@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-faka",
+  "main": "src/server/entry.worker.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/uploads/*"]
+  },
+  // 一键部署时 Cloudflare 会自动创建 D1 / KV 并回填 ID；数据表在首次请求时自动初始化
+  "d1_databases": [{ "binding": "DB", "database_name": "cf-faka","database_id": "c9c6d9d3-125b-42bc-83da-8f69ca879665" }],
+  "kv_namespaces": [{ "binding": "KV","id": "e3828d24d84b435d8b87e88e3b63e934" }],
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "observability": { "enabled": true }
+}
