@@ -50,4 +50,22 @@ export const epay: PaymentDriver = {
     if (p.trade_status !== "TRADE_SUCCESS") return { ok: false, reply: "success" };
     return { ok: true, orderNo: p.out_trade_no, tradeNo: p.trade_no, amount: toCents(p.money), reply: "success" };
   },
+  async query(cfg, orderNo) {
+    const base = cfg.gateway.replace(/\/+$/, "").replace(/\/submit\.php$/, "");
+    const attempts: Record<string, string>[] = [
+      { act: "order", pid: cfg.pid, out_trade_no: orderNo },
+      { act: "order", pid: cfg.pid, key: cfg.key, out_trade_no: orderNo },
+    ];
+    for (const params of attempts) {
+      const sign = md5(sortedQuery(params) + cfg.key);
+      const q = new URLSearchParams({ ...params, sign, sign_type: "MD5" });
+      try {
+        const res = await fetch(`${base}/api.php?${q.toString()}`, { signal: AbortSignal.timeout(10_000) });
+        const d = (await res.json().catch(() => null)) as any;
+        if (!d || Number(d.code) !== 1) continue;
+        return { paid: Number(d.status) === 1, tradeNo: d.trade_no ? String(d.trade_no) : undefined, amount: d.money != null ? toCents(String(d.money)) : undefined };
+      } catch { /* try next */ }
+    }
+    return { paid: false };
+  },
 };

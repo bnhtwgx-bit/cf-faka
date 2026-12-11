@@ -2,7 +2,7 @@ import { WorkerMailer } from "worker-mailer";
 import { createApp } from "./app";
 import { ensureSchema, normalizeParam } from "./db";
 import type { DB, Platform } from "./platform";
-import { expireOrders } from "./services/order";
+import { expireOrders, pollPendingPayments } from "./services/order";
 import { cleanupRateLimits } from "./services/ratelimit";
 import { processUpstreamQueue } from "./services/fulfill";
 import { syncDueSources } from "./services/upstream";
@@ -76,6 +76,7 @@ export default {
   async scheduled(_event, env, ctx) {
     const platform = makePlatform(env, ctx);
     await ensureSchema(platform.db, env.DB);
+    await pollPendingPayments(platform, "");
     await expireOrders(platform.db);
     await cleanupRateLimits(platform.db);
     await processUpstreamQueue(platform);

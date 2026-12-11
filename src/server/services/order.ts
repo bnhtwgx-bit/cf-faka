@@ -5,6 +5,7 @@ import { notify, orderLines } from "./notify";
 import { fulfillParts } from "./fulfill";
 import { getSettings } from "./settings";
 import { now } from "./util";
+import { DRIVERS } from "../payments";
 
 export type OrderStatus = "pending" | "paid" | "delivered" | "expired" | "failed";
 
@@ -165,4 +166,25 @@ export async function expireOrders(db: DB) {
   });
   await db.batch(stmts);
   return rows.length;
+}
+
+/** 主动查单兜底：支付回调不可达（如 workers.dev 域名被支付方网络拦截）时，
+ *  定时任务与订单页轮询主动向支付方查询待支付/刚过期订单，查到已付即发货。 */
+export async function pollPendingPayments(platform: Platform, origin: string, onlyOrderNo?: string) {
+  const db = platform.db;
+  const since = now() - 2 * 3600;
+  const orders = onlyOrderNo
+    ? await db.all<any>(`SELECT * FROM orders WHERE order_no=? AND status IN ('pending','expired')`, [onlyOrderNo])
+    : await db.all<any>(`SELECT * FROM orders WHERE status IN ('pending','expired') AND created_at>? ORDER BY id LIMIT 20`, [since]);
+  for (const order of orders) {
+    try {
+      const channel = await db.first<any>(`SELECT * FROM payment_channels WHERE id=? AND enabled=1`, [order.channel_id]);
+      const driver = channel && DRIVERS[channel.driver];
+      if (!driver?.query) continue;
+      const r = await driver.query(JSON.parse(channel.config || "{}"), order.order_no);
+      if (!r.paid) continue;
+      if (r.amount !== undefined && r.amount + 1 < order.total) continue;
+      await markPaid(platform, order.order_no, r.tradeNo || "", origin);
+    } catch (e) { console.error("poll payment failed", order.order_no, e); }
+  }
 }

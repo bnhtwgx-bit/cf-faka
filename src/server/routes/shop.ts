@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import type { AppEnv } from "../platform";
 import { DRIVERS } from "../payments";
 import { orderToken, timingSafeEqual } from "../services/auth";
-import { markPaid } from "../services/order";
+import { markPaid, pollPendingPayments } from "../services/order";
 import { describeProduct, loadOptions, resolveSelection, stockIndex } from "../services/catalog";
 import { getSettings, PUBLIC_KEYS } from "../services/settings";
 import { turnstileEnabled, verifyTurnstile } from "../services/turnstile";
@@ -219,8 +219,13 @@ async function publicOrder(c: Context<AppEnv>, order: any, withSecret: boolean) 
 shop.get("/orders/:no", async (c) => {
   const db = c.get("platform").db;
   const s = await getSettings(db);
-  const order = await db.first<any>(`SELECT * FROM orders WHERE order_no=?`, [c.req.param("no")]);
+  let order = await db.first<any>(`SELECT * FROM orders WHERE order_no=?`, [c.req.param("no")]);
   if (!order) return c.json({ error: "订单不存在" }, 404);
+  if (order.status === "pending" || order.status === "expired") {
+    // 回调不可达时的主动查单兜底（订单页轮询触发）
+    await pollPendingPayments(c.get("platform"), await siteBase(c), order.order_no).catch(() => {});
+    order = await db.first<any>(`SELECT * FROM orders WHERE order_no=?`, [order.order_no]);
+  }
   const token = c.req.query("token") || "";
   const ok = token && timingSafeEqual(token, await orderToken(order.order_no, s.jwt_secret));
   return c.json(await publicOrder(c, order, !!ok));

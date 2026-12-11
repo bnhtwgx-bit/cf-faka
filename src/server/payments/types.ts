@@ -38,6 +38,8 @@ export interface PaymentDriver {
   fields: ConfigField[];
   create(config: Record<string, string>, ctx: CreateContext): Promise<PayAction>;
   notify(config: Record<string, string>, req: Request): Promise<NotifyResult>;
+  /** 主动查单兜底：回调不可达时由定时任务/订单页轮询调用 */
+  query?(config: Record<string, string>, orderNo: string): Promise<{ paid: boolean; tradeNo?: string; amount?: number }>;
 }
 
 export async function readParams(req: Request): Promise<Record<string, string>> {
