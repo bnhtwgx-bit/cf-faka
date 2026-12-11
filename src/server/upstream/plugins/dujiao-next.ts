@@ -71,7 +71,7 @@ export function dujiaoNextAdapter(baseUrl: string, cred: Record<string, string>)
       const cats = await req("GET", "/api/v1/upstream/categories").catch(() => ({ categories: [] }));
       for (const c of cats.categories || []) catNames.set(Number(c.id), pick(c.name));
       for (let page = 1; page <= 50; page++) {
-        const d = await req("GET", `/api/v1/upstream/products?page=${page}&page_size=100`);
+        const d = await req("GET", `/api/v1/upstream/products?page=${page}&page_size=50`);
         for (const p of d.items || []) {
           const title = pick(p.title) || String(p.slug || p.id);
           const schema = p.manual_form_schema || {};
@@ -100,7 +100,7 @@ export function dujiaoNextAdapter(baseUrl: string, cred: Record<string, string>)
             });
           }
         }
-        if (!d.items?.length || page * 100 >= Number(d.total || 0)) break;
+        if (!d.items?.length || page * 50 >= Number(d.total || 0)) break;
       }
       return items;
     },
