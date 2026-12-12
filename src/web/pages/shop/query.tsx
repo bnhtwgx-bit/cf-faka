@@ -9,7 +9,7 @@ import { Empty, Field, StatusBadge } from "@/components/common";
 import { api, fmtTime, recentOrders, rememberOrder, yuan } from "@/lib/api";
 
 interface OrderBrief {
-  order_no: string; product_name: string; quantity: number; total: number; status: string; created_at: number; token?: string;
+  order_no: string; product_name: string; quantity: number; total: number; status: string; created_at: number; token?: string; detail_locked?: boolean;
 }
 
 export default function QueryPage() {
@@ -40,13 +40,13 @@ export default function QueryPage() {
       <Card>
         <CardHeader>
           <CardTitle>订单查询</CardTitle>
-          <CardDescription>输入订单号或下单时填写的联系方式</CardDescription>
+          <CardDescription>输入订单号或联系方式查看订单状态；查看卡密需用订单链接，或订单号 + 查询密码</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <Field label="订单号 / 联系方式">
             <Input value={keyword} onChange={(e) => setKeyword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} />
           </Field>
-          <Field label="查询密码" hint="下单时设置了查询密码才需要填写">
+          <Field label="查询密码" hint="用订单号查卡密时填写（下单时设置过才有）">
             <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} />
           </Field>
           <Button className="w-full" onClick={search} disabled={loading}>
@@ -61,7 +61,7 @@ export default function QueryPage() {
           <CardContent>
             {needPassword > 0 && (
               <p className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
-                还有 {needPassword} 个订单设置了查询密码，请输入正确的查询密码后再查询。多次输入错误会被暂时锁定。
+                有 {needPassword} 个订单设置了查询密码：用订单号 + 查询密码查询可查看卡密。多次输入错误会被暂时锁定。
               </p>
             )}
             {result.length === 0 ? (needPassword ? null : <Empty>未找到订单</Empty>) : <OrderList orders={result} />}
@@ -98,6 +98,7 @@ function OrderList({ orders }: { orders: OrderBrief[] }) {
             <div className="min-w-0 space-y-1">
               <div className="truncate font-medium">{o.product_name} × {o.quantity}</div>
               <div className="text-muted-foreground font-mono text-xs">{o.order_no} · {fmtTime(o.created_at)}</div>
+              {o.detail_locked && <div className="text-muted-foreground text-xs">卡密请用订单链接，或订单号 + 查询密码查看</div>}
             </div>
             <div className="flex shrink-0 items-center gap-3">
               <span className="font-medium">{yuan(o.total)}</span>
@@ -110,7 +111,7 @@ function OrderList({ orders }: { orders: OrderBrief[] }) {
             {inner}
           </Link>
         ) : (
-          <div key={o.order_no} className="flex items-center justify-between gap-3 py-3 opacity-70" title="查询密码错误，无法查看详情">
+          <div key={o.order_no} className="flex items-center justify-between gap-3 py-3 opacity-70" title="为保护卡密安全，凭联系方式只能看摘要；请用订单链接，或订单号 + 查询密码查看卡密">
             {inner}
           </div>
         );

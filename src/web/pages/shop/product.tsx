@@ -12,6 +12,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, Field } from "@/components/common";
 import { Turnstile, type TurnstileHandle } from "@/components/turnstile";
+import { SafeHtml } from "@/components/safe-html";
 import { api, rememberOrder, yuan } from "@/lib/api";
 import { useSite } from "@/lib/site";
 import { parseTheme } from "@/lib/theme";
@@ -131,7 +132,7 @@ export default function ProductPage() {
         <Card>
           <CardHeader><CardTitle>商品详情</CardTitle></CardHeader>
           <CardContent>
-            {p.description ? <div className="prose-content text-sm leading-relaxed" dangerouslySetInnerHTML={{ __html: p.description }} /> : <p className="text-muted-foreground text-sm">暂无介绍</p>}
+            {p.description ? <SafeHtml className="prose-content text-sm leading-relaxed" html={p.description} /> : <p className="text-muted-foreground text-sm">暂无介绍</p>}
           </CardContent>
         </Card>
       </div>
@@ -163,7 +164,7 @@ export default function ProductPage() {
           <CardContent className="space-y-4">
             {p.buy_prompt && (
               <Alert>
-                <AlertDescription className="prose-content" dangerouslySetInnerHTML={{ __html: p.buy_prompt }} />
+                <AlertDescription className="prose-content"><SafeHtml html={p.buy_prompt} /></AlertDescription>
               </Alert>
             )}
             {hasOptions && (
@@ -223,7 +224,7 @@ export default function ProductPage() {
                 <Input value={input} onChange={(e) => setInput(e.target.value)} placeholder={`请填写${p.input_label}`} />
               </Field>
             )}
-            <Field label="查询密码（可选）" hint="设置后，凭联系方式查询订单时需要输入此密码">
+            <Field label="查询密码（可选）" hint="设置后可用订单号 + 此密码查询卡密；不设置则只能凭订单链接查看，请保存好链接">
               <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
             </Field>
             <Field label="优惠码（可选）">

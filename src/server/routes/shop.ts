@@ -289,34 +289,41 @@ shop.post("/orders/query", async (c) => {
 
   const rows = await db.all<any>(`SELECT * FROM orders WHERE order_no=? OR contact=? ORDER BY id DESC LIMIT 20`, [kw, kw]);
   const pwd = String(password || "");
-  const authorized: any[] = [];
+  // 安全规则：完整卡密（delivery/buyer_input/token）仅凭订单 token 链接，
+  // 或「订单号 + 正确的查询密码」（且订单设了密码）返回。
+  // 凭联系方式查询、或订单未设查询密码时，只返回脱敏摘要，防止凭邮箱盗取他人卡密。
+  const visible: { order: any; full: boolean }[] = [];
   let needPassword = 0;
   let wrongPassword = false;
   for (const o of rows) {
+    const byOrderNo = kw === o.order_no;
     if (o.query_password) {
-      if (await verifyQueryPassword(o.query_password, pwd, s.jwt_secret)) authorized.push(o);
-      else {
+      const verified = pwd !== "" && (await verifyQueryPassword(o.query_password, pwd, s.jwt_secret));
+      if (verified) {
+        visible.push({ order: o, full: byOrderNo });
+      } else {
         needPassword++;
         if (pwd) wrongPassword = true;
+        // 摘要仍可见（商品/金额/状态），但不含卡密与 token
+        visible.push({ order: o, full: false });
       }
     } else {
-      authorized.push(o);
+      visible.push({ order: o, full: false });
     }
   }
 
-  // 没找到、全部未通过、或密码错误都算一次失败（即使同一联系方式下有无需密码的订单，猜密码也会被计数）
-  const failed = rows.length === 0 || authorized.length === 0 || wrongPassword;
+  // 没找到或密码错误都算一次失败（猜密码会被计数锁定）
+  const failed = rows.length === 0 || wrongPassword;
   if (failed) {
     const lockedIp = await hit(db, ipKey, r.queryFails);
     const lockedKw = await hit(db, kwKey, r.queryFails);
-    if ((lockedIp || lockedKw) && !authorized.length) return tooMany(c, await lockedFor(db, [ipKey, kwKey]));
+    if ((lockedIp || lockedKw) && !visible.some((v) => v.full)) return tooMany(c, await lockedFor(db, [ipKey, kwKey]));
   } else {
     await reset(db, kwKey);
   }
 
   const result = [];
-  for (const o of authorized) result.push(await publicOrder(c, o, true));
-  // 未通过验证的订单不返回任何详情，只告诉买家有几个订单需要密码
+  for (const v of visible) result.push({ ...(await publicOrder(c, v.order, v.full)), detail_locked: !v.full });
   return c.json({ orders: result, need_password: needPassword });
 });
 

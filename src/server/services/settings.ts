@@ -1,4 +1,5 @@
 import type { DB } from "../platform";
+import { stripDangerousHtml } from "./sanitize";
 
 export const DEFAULT_SETTINGS = {
   site_name: "发卡商城",
@@ -24,6 +25,15 @@ export const DEFAULT_SETTINGS = {
   turnstile_secret_key: "",
   // 供货 API 总开关
   supply_api_enabled: "0",
+  // 16688 自动发货（默认关 + 默认 dry-run；secret 只存 settings，不进日志）
+  shop16688_enabled: "0",
+  shop16688_dry_run: "1",
+  shop16688_app_id: "",
+  shop16688_secret: "",
+  shop16688_mapping: "",
+  shop16688_max_cost_cents: "20000",
+  shop16688_daily_cap_cents: "50000",
+  shop16688_pending_status: "",
   // 防爆破（始终开启，可调整频率）
   rl_query_rpm: "20",
   rl_query_max_fails: "5",
@@ -80,7 +90,7 @@ export async function saveSettings(db: DB, patch: Record<string, string>) {
   await db.batch(
     entries.map(([k, v]) => ({
       sql: `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      params: [k, String(v ?? "")],
+      params: [k, k === "site_notice" || k === "site_footer" ? stripDangerousHtml(String(v ?? "")) : String(v ?? "")],
     })),
   );
   cache.delete(db);

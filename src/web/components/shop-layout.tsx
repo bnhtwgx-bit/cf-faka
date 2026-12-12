@@ -4,6 +4,7 @@ import { Search, ShoppingBag } from "lucide-react";
 import { useSite } from "@/lib/site";
 import { applyTheme, parseTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import { SafeHtml } from "@/components/safe-html";
 
 export function ShopLayout() {
   const { info } = useSite();
@@ -36,7 +37,7 @@ export function ShopLayout() {
       </main>
       <footer className="text-muted-foreground border-t py-6 text-center text-xs">
         {site?.site_footer ? (
-          <div className="prose-content" dangerouslySetInnerHTML={{ __html: site.site_footer }} />
+          <SafeHtml className="prose-content" html={site.site_footer} />
         ) : (
           <span>© {new Date().getFullYear()} {site?.site_name}</span>
         )}

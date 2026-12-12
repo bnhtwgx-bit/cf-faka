@@ -1,0 +1,218 @@
+// 16688 自动发货核心单测：node --test test/shop16688.test.mjs（Node >=22.6 类型剥离直接跑 TS 核心）
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import {
+  canonical16688, sign16688, parseShop16688Config, guardCheck, shanghaiDayStart,
+  internalOrderNo, extractOrders, processShop16688, Shop16688ApiError,
+} from "../src/server/services/shop16688-core.ts";
+
+/* ---------------- 签名对拍（独立用 node:crypto 计算期望值） ---------------- */
+
+test("签名：canonical 串与 HMAC 与官方规则一致", async () => {
+  const params = { trade_no: "T123", app_id: "app1", timestamp: "1700000000", nonce: "abc", sign: "ignored" };
+  const canonical = canonical16688("/openApi/order/deliver", params);
+  assert.equal(canonical, "POST\norder\ndeliver\napp_id=app1&nonce=abc&timestamp=1700000000&trade_no=T123");
+  const expected = createHmac("sha256", "s3cret").update(canonical).digest("hex");
+  assert.equal(await sign16688("s3cret", "/openApi/order/deliver", params), expected);
+});
+
+test("签名：controller/action 小写、嵌套对象与布尔序列化", () => {
+  const c = canonical16688("/openApi/stockSecretBatch/add", {
+    goods_no: "G1", content: "x", split_type: 3, remove_repeat: 0, flag: true, meta: { b: 1, a: "中文" },
+  });
+  assert.equal(c, 'POST\nstocksecretbatch\nadd\ncontent=x&flag=true&goods_no=G1&meta={"a":"中文","b":1}&remove_repeat=0&split_type=3');
+});
+
+/* ---------------- 配置与护栏 ---------------- */
+
+test("配置：默认关 + 默认 dry-run；开启缺密钥/映射时报错", () => {
+  const { config } = parseShop16688Config({});
+  assert.equal(config.enabled, false);
+  assert.equal(config.dryRun, true);
+  const bad = parseShop16688Config({ shop16688_enabled: "1" });
+  assert.ok(bad.errors.length >= 2);
+  const ok = parseShop16688Config({
+    shop16688_enabled: "1", shop16688_dry_run: "0", shop16688_app_id: "a", shop16688_secret: "s",
+    shop16688_mapping: '{"G1":{"product_id":7,"delivery":"card","max_cost_cents":1000}}',
+  });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.config.dryRun, false);
+  assert.equal(ok.config.mapping.G1.delivery, "card");
+  assert.equal(ok.config.mapping.G1.maxCostCents, 1000);
+  const badJson = parseShop16688Config({ shop16688_mapping: "{oops" });
+  assert.ok(badJson.errors.some((e) => e.includes("JSON")));
+});
+
+test("护栏：成本未知/超单笔/超每日上限分别拦截", () => {
+  assert.equal(guardCheck({ estCostCents: null, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 0 }).ok, false);
+  assert.equal(guardCheck({ estCostCents: 0, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 0 }).ok, false);
+  assert.equal(guardCheck({ estCostCents: 101, maxCostCents: 100, dailyCapCents: 1000, dailySpentCents: 0 }).ok, false);
+  const daily = guardCheck({ estCostCents: 60, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50 });
+  assert.equal(daily.ok, false);
+  assert.equal(daily.retryLater, true);
+  assert.equal(guardCheck({ estCostCents: 50, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50 }).ok, true);
+});
+
+test("上海日界与内部订单号确定性", () => {
+  // 2026-12-12 14:00 CST = 06:00 UTC，当日 0 点 CST = 2026-12-11 16:00 UTC
+  assert.equal(shanghaiDayStart(Date.UTC(2026, 11, 12, 6, 0)), Date.UTC(2026, 11, 11, 16, 0));
+  assert.equal(internalOrderNo("T-123"), internalOrderNo("T-123"));
+  assert.notEqual(internalOrderNo("T-123"), internalOrderNo("T-124"));
+  assert.ok(internalOrderNo("X".repeat(100)).length <= 32);
+});
+
+test("订单列表宽容解析", () => {
+  const orders = extractOrders({ list: [{ trade_no: "T1", goods_no: "G1", quantity: 2, status: "待发货", remark: "CODE42" }] });
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].buyerInput, "CODE42");
+  assert.equal(orders[0].quantity, 2);
+});
+
+/* ---------------- 状态机（假 store/client/fulfill） ---------------- */
+
+function fakeDeps(over = {}) {
+  const rows = new Map();
+  const calls = { fulfill: 0, deliver: [], addCard: [], internal: [], notify: [] };
+  const store = {
+    async getRow(t) { return rows.get(t) ?? null; },
+    async insertRow(r) { if (rows.has(r.trade_no)) return false; rows.set(r.trade_no, { ...r }); return true; },
+    async updateRow(t, patch) { Object.assign(rows.get(t), patch); },
+    async updateRowIf(t, from, patch) {
+      const r = rows.get(t);
+      if (!r || !from.includes(r.status)) return false;
+      Object.assign(r, patch); return true;
+    },
+    async listInFlight() { return [...rows.values()].filter((r) => ["purchasing", "delivered_content"].includes(r.status)); },
+    async dailySpentCents() {
+      return [...rows.values()]
+        .filter((r) => ["purchasing", "delivered_content", "delivered", "needs_manual"].includes(r.status))
+        .reduce((a, r) => a + Math.max(r.est_cost, r.actual_cost), 0);
+    },
+    async createInternalOrder(i) { calls.internal.push(i); },
+  };
+  const client = {
+    async listOrders() { return over.orders ?? [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "待发货", buyerInput: "", raw: {} }]; },
+    async orderInfo() { return null; },
+    async deliver(t) { calls.deliver.push(t); if (over.deliverError) throw over.deliverError; },
+    async addCard(g, c) { calls.addCard.push([g, c]); if (over.addCardError) throw over.addCardError; },
+  };
+  const deps = {
+    store, client,
+    async fulfill() { calls.fulfill++; return over.fulfillOutcome ?? { state: "delivered", content: "CARD-XYZ", costCents: 500, error: "" }; },
+    async estimateCost() { return over.est === undefined ? 500 : over.est; },
+    async productInfo() { return over.product ?? { name: "本站商品", inputLabel: "", deliveryType: "upstream" }; },
+    notify(kind, row, detail) { calls.notify.push([kind, row.trade_no, detail]); },
+    now: () => 1_700_000_000_000,
+  };
+  return { rows, calls, deps };
+}
+
+const cfg = (over = {}) => ({
+  enabled: true, dryRun: false, appId: "a", secret: "s",
+  mapping: { G1: { productId: 7, optionId: 0, delivery: "manual" } },
+  maxCostCents: 20000, dailyCapCents: 50000, pendingStatus: "", ...over,
+});
+
+test("全流程：采购→标记发货，重复轮询不重复采购", async () => {
+  const { rows, calls, deps } = fakeDeps();
+  const s1 = await processShop16688(cfg(), deps);
+  assert.equal(s1.delivered, 1);
+  assert.equal(rows.get("T1").status, "delivered");
+  assert.equal(calls.fulfill, 1);
+  assert.deepEqual(calls.deliver, ["T1"]);
+  assert.equal(calls.internal.length, 1);
+  const s2 = await processShop16688(cfg(), deps); // 列表里还有同一单
+  assert.equal(calls.fulfill, 1, "不得重复采购");
+  assert.equal(calls.deliver.length, 1, "不得重复发货");
+  assert.equal(s2.delivered, 0);
+});
+
+test("dry-run：只记录 seen，不采购不发货", async () => {
+  const { rows, calls, deps } = fakeDeps();
+  await processShop16688(cfg({ dryRun: true }), deps);
+  assert.equal(rows.get("T1").status, "seen");
+  assert.equal(calls.fulfill, 0);
+  assert.equal(calls.deliver.length, 0);
+});
+
+test("未映射/超上限：挂起 parked 且不采购", async () => {
+  const a = fakeDeps({ orders: [{ tradeNo: "T9", goodsNo: "GX", quantity: 1, statusText: "待发货", buyerInput: "", raw: {} }] });
+  await processShop16688(cfg(), a.deps);
+  assert.equal(a.rows.get("T9").status, "parked");
+  assert.equal(a.calls.fulfill, 0);
+
+  const b = fakeDeps({ est: 99999 });
+  await processShop16688(cfg(), b.deps);
+  assert.equal(b.rows.get("T1").status, "parked");
+  assert.match(b.rows.get("T1").error, /单笔上限/);
+  assert.equal(b.calls.fulfill, 0);
+});
+
+test("每日上限：第二单被拦", async () => {
+  const orders = [1, 2].map((i) => ({ tradeNo: `T${i}`, goodsNo: "G1", quantity: 1, statusText: "待发货", buyerInput: "", raw: {} }));
+  const { rows, calls, deps } = fakeDeps({ orders, est: 400 });
+  await processShop16688(cfg({ dailyCapCents: 500 }), deps);
+  assert.equal(rows.get("T1").status, "delivered");
+  assert.equal(rows.get("T2").status, "parked");
+  assert.match(rows.get("T2").error, /每日上限/);
+  assert.equal(calls.fulfill, 1);
+});
+
+test("需要买家输入却解析不到：挂起不采购", async () => {
+  const { rows, calls, deps } = fakeDeps({ product: { name: "助力", inputLabel: "邀请码", deliveryType: "upstream" } });
+  await processShop16688(cfg(), deps);
+  assert.equal(rows.get("T1").status, "parked");
+  assert.equal(calls.fulfill, 0);
+});
+
+test("上游 pending：保持 purchasing，下轮只查询推进", async () => {
+  let n = 0;
+  const { rows, deps } = fakeDeps();
+  deps.fulfill = async () => (++n === 1
+    ? { state: "pending", content: "", costCents: 500, error: "等待发货" }
+    : { state: "delivered", content: "CARD-XYZ", costCents: 500, error: "" });
+  await processShop16688(cfg(), deps);
+  assert.equal(rows.get("T1").status, "purchasing");
+  await processShop16688(cfg(), deps);
+  assert.equal(rows.get("T1").status, "delivered");
+  assert.equal(n, 2);
+});
+
+test("card 模式：加卡后 deliver 失败，下轮只重试 deliver 不重复加卡", async () => {
+  let failDeliver = true;
+  const { rows, calls, deps } = fakeDeps();
+  deps.client.deliver = async (t) => {
+    calls.deliver.push(t);
+    if (failDeliver) throw new Shop16688ApiError("16688 接口报错（/openApi/order/deliver，code=500）：繁忙", false);
+  };
+  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card" } } });
+  await processShop16688(c, deps);
+  assert.equal(rows.get("T1").status, "delivered_content");
+  assert.equal(calls.addCard.length, 1);
+  failDeliver = false;
+  await processShop16688(c, deps);
+  assert.equal(rows.get("T1").status, "delivered");
+  assert.equal(calls.addCard.length, 1, "不得重复加卡");
+  assert.equal(calls.fulfill, 1, "不得重复采购");
+});
+
+test("card 模式：加卡结果不确定 → needs_manual 且不再重试", async () => {
+  const err = new Shop16688ApiError("16688 请求失败（/openApi/stockSecretBatch/add）：TimeoutError", true);
+  const { rows, calls, deps } = fakeDeps({ addCardError: err });
+  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card" } } });
+  await processShop16688(c, deps);
+  assert.equal(rows.get("T1").status, "needs_manual");
+  await processShop16688(c, deps);
+  assert.equal(calls.addCard.length, 1, "不确定结果禁止自动重加");
+});
+
+test("数字状态且未配置 pendingStatus：跳过不处理", async () => {
+  const { rows, calls, deps } = fakeDeps({
+    orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "2", buyerInput: "", raw: {} }],
+  });
+  const s = await processShop16688(cfg(), deps);
+  assert.equal(s.skipped, 1);
+  assert.equal(rows.size, 0);
+  assert.equal(calls.fulfill, 0);
+});

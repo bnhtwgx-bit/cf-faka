@@ -1,0 +1,537 @@
+/**
+ * 16688 自动发货核心逻辑（纯逻辑 + 依赖注入，便于单测；接线见 shop16688.ts）。
+ *
+ * 背景：16688 店铺订单付款后，本站定时轮询待发货订单，按映射表找到本站商品，
+ * 复用现有上游采购（fulfillParts）买货，再把交付内容发回 16688。
+ *
+ * 16688 官方开放 API（网关 https://www.16688.com.cn/openApi）：
+ * - POST JSON，body 含 app_id / timestamp（秒，字符串）/ nonce / sign + 业务参数
+ * - sign = HMAC-SHA256(secret, "POST\n<controller小写>\n<action小写>\n<按键名排序的 k=v&...>")
+ *   的小写 hex；k=v 串包含 app_id/timestamp/nonce，不含 sign 本身
+ * - 用到的接口：/openApi/order/list、/openApi/order/info（trade_no）、
+ *   /openApi/order/deliver（trade_no，人工发货标记）、
+ *   /openApi/stockSecretBatch/add（goods_no, content, split_type）
+ *
+ * 假设（无真实密钥、未实测，启用前必须只读核对，见 docs/16688-auto-delivery.md）：
+ * 1. 响应包络为 { code, msg/message, data }，code 为 0/1/200 视为成功（做了宽容解析）；
+ * 2. order/list 的 status 参数取值未知：配置 shop16688_pending_status 填了才传 status
+ *    并信任返回列表；没填则不传 status，只处理状态文本含「待发货/已付款」的订单，
+ *    数字状态一律跳过（宁可不发，不可误发）；
+ * 3. 订单字段名做了多候选宽容解析（trade_no/goods_no/quantity/remark 等）；
+ * 4. 人工发货商品的 order/deliver 只标记发货、不传内容：manual 模式下买家拿不到
+ *    交付内容（仍需按商品描述联系客服），内容只存本站后台并通知管理员；
+ *    真自动交付需把 16688 商品改成卡密类型并用 card 模式（加卡密 + 标记发货），
+ *    且假设付款后补加的卡密会被平台分配给该待发货订单——此点必须实测确认。
+ *
+ * 幂等与防重复采购：
+ * - shop16688_orders 以 trade_no 为主键，采购前先落库占位（INSERT OR IGNORE），
+ *   同一 trade_no 只建一个内部订单、只走一遍采购；
+ * - 采购结果不确定（上游 pending/retry）时只查询、不重新下单（fulfillParts 内部
+ *   对同一 binding 用同一幂等号且 attempts>0 后走 query）；
+ * - 卡密 add 结果不确定（网络超时）时停下转人工，绝不重加（重加的卡可能卖给下一单）；
+ * - deliver 可安全重试（已发货的报错按成功处理）。
+ */
+
+export interface Shop16688Mapping {
+  productId: number;
+  optionId: number;
+  /** manual = 只标记发货（内容不经 API 给买家）；card = 加卡密后标记发货 */
+  delivery: "manual" | "card";
+  /** 该商品单笔成本上限（分），覆盖全局上限 */
+  maxCostCents?: number;
+}
+
+export interface Shop16688Config {
+  enabled: boolean;
+  dryRun: boolean;
+  appId: string;
+  secret: string;
+  mapping: Record<string, Shop16688Mapping>;
+  /** 单笔采购成本上限（分） */
+  maxCostCents: number;
+  /** 每日采购成本上限（分，按 Asia/Shanghai 自然日） */
+  dailyCapCents: number;
+  /** order/list 的待发货 status 取值，空 = 不传、按状态文本过滤 */
+  pendingStatus: string;
+}
+
+const toInt = (v: unknown, def = 0) => {
+  const n = parseInt(String(v ?? ""), 10);
+  return Number.isFinite(n) ? n : def;
+};
+
+/** 从 settings 解析配置；errors 非空时调用方应拒绝启用（fail-closed） */
+export function parseShop16688Config(s: Record<string, string>): { config: Shop16688Config; errors: string[] } {
+  const errors: string[] = [];
+  const mapping: Record<string, Shop16688Mapping> = {};
+  const rawMapping = (s.shop16688_mapping || "").trim();
+  if (rawMapping) {
+    try {
+      const obj = JSON.parse(rawMapping);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("映射必须是 JSON 对象");
+      for (const [goodsNo, v] of Object.entries<any>(obj)) {
+        const productId = toInt(v?.product_id ?? v?.productId);
+        if (!goodsNo || productId <= 0) { errors.push(`映射 ${goodsNo || "(空)"} 缺少有效的 product_id`); continue; }
+        const delivery = v?.delivery === "card" ? "card" : "manual";
+        const max = toInt(v?.max_cost_cents ?? v?.maxCostCents);
+        mapping[goodsNo] = {
+          productId,
+          optionId: Math.max(0, toInt(v?.option_id ?? v?.optionId)),
+          delivery,
+          ...(max > 0 ? { maxCostCents: max } : {}),
+        };
+      }
+    } catch (e: any) {
+      errors.push(`shop16688_mapping 不是合法 JSON：${e?.message || e}`);
+    }
+  }
+  const config: Shop16688Config = {
+    enabled: s.shop16688_enabled === "1",
+    dryRun: s.shop16688_dry_run !== "0", // 默认 dry-run，只有显式填 0 才真采购
+    appId: (s.shop16688_app_id || "").trim(),
+    secret: (s.shop16688_secret || "").trim(),
+    mapping,
+    maxCostCents: toInt(s.shop16688_max_cost_cents, 20000),
+    dailyCapCents: toInt(s.shop16688_daily_cap_cents, 50000),
+    pendingStatus: (s.shop16688_pending_status || "").trim(),
+  };
+  if (config.enabled) {
+    if (!config.appId || !config.secret) errors.push("已开启但未填写 app_id / secret");
+    if (!Object.keys(mapping).length) errors.push("已开启但映射表为空");
+    if (config.maxCostCents <= 0) errors.push("单笔成本上限必须大于 0");
+    if (config.dailyCapCents <= 0) errors.push("每日采购上限必须大于 0");
+  }
+  return { config, errors };
+}
+
+/* ------------------------------ 签名 ------------------------------ */
+
+function normalizeValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(normalizeValue);
+  if (v && typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (!entries.length) return [];
+    return Object.fromEntries(entries.map(([k, val]) => [k, normalizeValue(val)]));
+  }
+  return v;
+}
+
+/** 与官方 PHP 示例一致的值序列化：bool→true/false，null→空，数组/对象→紧凑 JSON（键排序） */
+export function canonicalValue(v: unknown): string {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") {
+    return JSON.stringify(normalizeValue(v)).replace(new RegExp("\\u2028", "g"), "\\u2028").replace(new RegExp("\\u2029", "g"), "\\u2029");
+  }
+  if (typeof v === "number" && !Number.isInteger(v)) return String(parseFloat(v.toPrecision(14)));
+  return String(v);
+}
+
+/** 待签名字符串：POST\n<controller小写>\n<action小写>\n<排序后 k=v&...>（不含 sign） */
+export function canonical16688(path: string, params: Record<string, unknown>): string {
+  const parts = path.split("/").filter(Boolean);
+  if (parts.length !== 3 || parts[0] !== "openApi") throw new Error(`不是 /openApi/<controller>/<action> 路径：${path}`);
+  const pairs = Object.keys(params)
+    .filter((k) => k !== "sign")
+    .sort()
+    .map((k) => `${k}=${canonicalValue(params[k])}`)
+    .join("&");
+  return `POST\n${parts[1].toLowerCase()}\n${parts[2].toLowerCase()}\n${pairs}`;
+}
+
+export async function sign16688(secret: string, path: string, params: Record<string, unknown>): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical16688(path, params)));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/* ------------------------------ API 客户端 ------------------------------ */
+
+export class Shop16688ApiError extends Error {
+  /** true = 结果不确定（网络错误/超时，请求可能已到达），调用方不得盲目重试有副作用的操作 */
+  uncertain: boolean;
+  constructor(message: string, uncertain: boolean) {
+    super(message);
+    this.uncertain = uncertain;
+  }
+}
+
+export interface RemoteOrder {
+  tradeNo: string;
+  goodsNo: string;
+  quantity: number;
+  statusText: string;
+  buyerInput: string;
+  raw: Record<string, any>;
+}
+
+const pick = (o: Record<string, any>, keys: string[]) => {
+  for (const k of keys) if (o?.[k] !== undefined && o?.[k] !== null && o?.[k] !== "") return o[k];
+  return undefined;
+};
+
+export function parseRemoteOrder(o: Record<string, any>): RemoteOrder | null {
+  if (!o || typeof o !== "object") return null;
+  const tradeNo = String(pick(o, ["trade_no", "tradeNo", "order_no", "orderNo", "id"]) ?? "").trim();
+  if (!tradeNo) return null;
+  const goods = (o.goods && typeof o.goods === "object" ? o.goods : {}) as Record<string, any>;
+  return {
+    tradeNo,
+    goodsNo: String(pick(o, ["goods_no", "goodsNo"]) ?? pick(goods, ["goods_no", "goodsNo", "no"]) ?? "").trim(),
+    quantity: Math.max(1, toInt(pick(o, ["quantity", "num", "count", "buy_num", "goods_num"]), 1)),
+    statusText: String(pick(o, ["status_text", "status_name", "statusName", "status"]) ?? ""),
+    buyerInput: String(
+      pick(o, ["buyer_input", "buyer_remark", "remark", "message", "buyer_message", "input", "form_data", "custom_input"]) ?? "",
+    ).trim(),
+    raw: o,
+  };
+}
+
+export function extractOrders(data: unknown): RemoteOrder[] {
+  const list: any[] = Array.isArray(data)
+    ? data
+    : Array.isArray((data as any)?.list) ? (data as any).list
+    : Array.isArray((data as any)?.rows) ? (data as any).rows
+    : Array.isArray((data as any)?.items) ? (data as any).items
+    : Array.isArray((data as any)?.data) ? (data as any).data
+    : [];
+  return list.map(parseRemoteOrder).filter((x): x is RemoteOrder => !!x);
+}
+
+export interface Shop16688ClientLike {
+  listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]>;
+  orderInfo(tradeNo: string): Promise<RemoteOrder | null>;
+  deliver(tradeNo: string): Promise<void>;
+  addCard(goodsNo: string, content: string): Promise<void>;
+}
+
+export class Shop16688Client implements Shop16688ClientLike {
+  private cfg: { appId: string; secret: string };
+  private fetchFn: typeof fetch;
+  private base: string;
+  constructor(
+    cfg: { appId: string; secret: string },
+    fetchFn: typeof fetch = fetch,
+    base = "https://www.16688.com.cn",
+  ) {
+    this.cfg = cfg;
+    this.fetchFn = fetchFn;
+    this.base = base;
+  }
+
+  async call(path: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    const nonceBytes = crypto.getRandomValues(new Uint8Array(16));
+    const body: Record<string, unknown> = {
+      ...params,
+      app_id: this.cfg.appId,
+      timestamp: String(Math.floor(Date.now() / 1000)),
+      nonce: [...nonceBytes].map((b) => b.toString(16).padStart(2, "0")).join(""),
+    };
+    body.sign = await sign16688(this.cfg.secret, path, body);
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.base}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (e: any) {
+      // 网络错误/超时：请求可能已到达，结果不确定。错误信息不含密钥与签名。
+      throw new Shop16688ApiError(`16688 请求失败（${path}）：${e?.name || "network error"}`, true);
+    }
+    const text = await res.text().catch(() => "");
+    let json: any = null;
+    try { json = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
+    if (!res.ok) throw new Shop16688ApiError(`16688 HTTP ${res.status}（${path}）${json?.msg || json?.message ? `：${json.msg || json.message}` : ""}`, res.status >= 500);
+    if (!json || typeof json !== "object") throw new Shop16688ApiError(`16688 响应不是 JSON（${path}）`, true);
+    const code = json.code;
+    const ok = json.success === true || code === undefined || [0, 1, 200, "0", "1", "200"].includes(code);
+    if (!ok) throw new Shop16688ApiError(`16688 接口报错（${path}，code=${code}）：${json.msg || json.message || "未知错误"}`, false);
+    return json.data ?? json.result ?? json;
+  }
+
+  async listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]> {
+    const params: Record<string, unknown> = { page_no: 1, page_size: 50, start_time: sinceSec };
+    if (pendingStatus) params.status = /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus;
+    return extractOrders(await this.call("/openApi/order/list", params));
+  }
+
+  async orderInfo(tradeNo: string): Promise<RemoteOrder | null> {
+    const data: any = await this.call("/openApi/order/info", { trade_no: tradeNo });
+    return parseRemoteOrder(data?.order && typeof data.order === "object" ? data.order : data);
+  }
+
+  async deliver(tradeNo: string): Promise<void> {
+    try {
+      await this.call("/openApi/order/deliver", { trade_no: tradeNo });
+    } catch (e: any) {
+      if (e instanceof Shop16688ApiError && !e.uncertain && /已发货|已完成|already/i.test(e.message)) return; // 重复标记按成功
+      throw e;
+    }
+  }
+
+  async addCard(goodsNo: string, content: string): Promise<void> {
+    // split_type=3 整段为一张；remove_repeat=0 避免与库存已有内容判重被吞
+    await this.call("/openApi/stockSecretBatch/add", { goods_no: goodsNo, content, split_type: 3, remove_repeat: 0 });
+  }
+}
+
+/* ------------------------------ 护栏 ------------------------------ */
+
+export type GuardResult = { ok: true } | { ok: false; reason: string; retryLater: boolean };
+
+export function guardCheck(input: {
+  estCostCents: number | null;
+  maxCostCents: number;
+  dailyCapCents: number;
+  dailySpentCents: number;
+}): GuardResult {
+  if (input.estCostCents === null || input.estCostCents <= 0)
+    return { ok: false, reason: "无法预估采购成本（无可用货源绑定或进价为 0），转人工", retryLater: false };
+  if (input.estCostCents > input.maxCostCents)
+    return { ok: false, reason: `预估成本 ¥${(input.estCostCents / 100).toFixed(2)} 超过单笔上限 ¥${(input.maxCostCents / 100).toFixed(2)}，转人工`, retryLater: false };
+  if (input.dailySpentCents + input.estCostCents > input.dailyCapCents)
+    return { ok: false, reason: `今日已采购 ¥${(input.dailySpentCents / 100).toFixed(2)}，加上本单超过每日上限 ¥${(input.dailyCapCents / 100).toFixed(2)}，明日再试`, retryLater: true };
+  return { ok: true };
+}
+
+/** Asia/Shanghai 当日 0 点的毫秒时间戳（固定 UTC+8，中国无夏令时） */
+export function shanghaiDayStart(nowMs: number): number {
+  const shifted = new Date(nowMs + 8 * 3600_000);
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - 8 * 3600_000;
+}
+
+/* ------------------------------ 状态机 ------------------------------ */
+
+export type RowStatus = "seen" | "parked" | "purchasing" | "delivered_content" | "delivered" | "needs_manual";
+
+export interface Shop16688Row {
+  trade_no: string;
+  goods_no: string;
+  product_id: number;
+  option_id: number;
+  quantity: number;
+  buyer_input: string;
+  internal_order_no: string;
+  status: RowStatus;
+  est_cost: number;
+  actual_cost: number;
+  delivery_content: string;
+  /** 卡密是否已成功加入 16688 库存（防 deliver 失败重试时重复加卡） */
+  card_added: number;
+  error: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Shop16688Store {
+  getRow(tradeNo: string): Promise<Shop16688Row | null>;
+  /** INSERT OR IGNORE，返回 true 表示本次占位成功 */
+  insertRow(row: Shop16688Row): Promise<boolean>;
+  updateRow(tradeNo: string, patch: Partial<Shop16688Row>): Promise<void>;
+  /** 仅当当前状态在 from 内时更新，返回是否成功（原子抢占） */
+  updateRowIf(tradeNo: string, from: RowStatus[], patch: Partial<Shop16688Row>): Promise<boolean>;
+  listInFlight(limit: number): Promise<Shop16688Row[]>;
+  dailySpentCents(dayStartMs: number): Promise<number>;
+  createInternalOrder(input: {
+    orderNo: string; productId: number; productName: string; optionId: number;
+    quantity: number; buyerInput: string; tradeNo: string;
+  }): Promise<void>;
+}
+
+export interface FulfillOutcome {
+  /** delivered = 已拿到内容；pending = 上游处理中（只查询不重下）；failed = 明确失败转人工 */
+  state: "delivered" | "pending" | "failed";
+  content: string;
+  costCents: number;
+  error: string;
+}
+
+export interface Shop16688Deps {
+  store: Shop16688Store;
+  client: Shop16688ClientLike;
+  /** 复用现有上游采购：对内部订单尝试履约/查询，绝不为同一内部订单重复下单 */
+  fulfill: (internalOrderNo: string) => Promise<FulfillOutcome>;
+  /** 预估成本（分），null = 无法预估 */
+  estimateCost: (productId: number, optionId: number, quantity: number) => Promise<number | null>;
+  productInfo: (productId: number) => Promise<{ name: string; inputLabel: string; deliveryType: string } | null>;
+  notify: (kind: "parked" | "needs_manual" | "delivered", row: Shop16688Row, detail: string) => void;
+  now?: () => number;
+  log?: (msg: string) => void;
+}
+
+export interface Shop16688Summary {
+  scanned: number; delivered: number; purchasing: number; parked: number; skipped: number; errors: string[];
+}
+
+/** 内部订单号：由 trade_no 确定性生成，同一 16688 订单永远对应同一内部订单 */
+export function internalOrderNo(tradeNo: string): string {
+  let h = 0x811c9dc5;
+  for (const ch of tradeNo) { h ^= ch.codePointAt(0)!; h = Math.imul(h, 0x01000193) >>> 0; }
+  const clean = tradeNo.replace(/[^A-Za-z0-9]/g, "").slice(-16);
+  return `S16688${clean}${h.toString(16).padStart(8, "0")}`.slice(0, 32);
+}
+
+const isPendingText = (t: string) => /待发货|已付款|paid/i.test(t);
+
+export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps): Promise<Shop16688Summary> {
+  const now = deps.now ?? Date.now;
+  const log = deps.log ?? (() => {});
+  const sum: Shop16688Summary = { scanned: 0, delivered: 0, purchasing: 0, parked: 0, skipped: 0, errors: [] };
+  if (!cfg.enabled) return sum;
+
+  const handle = async (remote: RemoteOrder) => {
+    sum.scanned++;
+    let row = await deps.store.getRow(remote.tradeNo);
+    if (row?.status === "delivered" || row?.status === "needs_manual") { sum.skipped++; return; }
+
+    if (!row || row.status === "seen" || row.status === "parked") {
+      // 尚未采购：先过映射/护栏，再占位
+      const mapping = cfg.mapping[remote.goodsNo];
+      const base: Shop16688Row = row ?? {
+        trade_no: remote.tradeNo, goods_no: remote.goodsNo, product_id: mapping?.productId ?? 0,
+        option_id: mapping?.optionId ?? 0, quantity: remote.quantity, buyer_input: remote.buyerInput,
+        internal_order_no: internalOrderNo(remote.tradeNo), status: "seen",
+        est_cost: 0, actual_cost: 0, delivery_content: "", card_added: 0, error: "", created_at: now(), updated_at: now(),
+      };
+      const park = async (reason: string) => {
+        const changed = !row || row.status !== "parked" || row.error !== reason;
+        if (!row) await deps.store.insertRow({ ...base, status: cfg.dryRun ? "seen" : "parked", error: reason, updated_at: now() });
+        else await deps.store.updateRow(remote.tradeNo, { status: cfg.dryRun ? "seen" : "parked", error: reason, updated_at: now() });
+        sum.parked++;
+        if (changed && !cfg.dryRun) deps.notify("parked", { ...base, status: "parked", error: reason }, reason);
+        log(`16688 订单 ${remote.tradeNo} 挂起：${reason}`);
+      };
+
+      if (!mapping) return park(`商品 ${remote.goodsNo || "(未知)"} 未配置映射`);
+      const product = await deps.productInfo(mapping.productId);
+      if (!product) return park(`映射的本站商品 ${mapping.productId} 不存在`);
+      if (product.deliveryType === "manual") return park(`本站商品 ${mapping.productId} 是人工发货，无法自动采购`);
+
+      // 买家输入（邀请码/用户名/邮箱等）：列表里没有就查详情；商品需要输入却拿不到则不采购
+      let buyerInput = remote.buyerInput || base.buyer_input;
+      if (!buyerInput && product.inputLabel) {
+        const info = await deps.client.orderInfo(remote.tradeNo).catch(() => null);
+        buyerInput = info?.buyerInput || "";
+      }
+      if (product.inputLabel && !buyerInput)
+        return park(`商品需要买家输入「${product.inputLabel}」，但 16688 订单里没解析到，转人工`);
+
+      const est = await deps.estimateCost(mapping.productId, mapping.optionId, remote.quantity);
+      const spent = await deps.store.dailySpentCents(shanghaiDayStart(now()));
+      const guard = guardCheck({
+        estCostCents: est,
+        maxCostCents: mapping.maxCostCents ?? cfg.maxCostCents,
+        dailyCapCents: cfg.dailyCapCents,
+        dailySpentCents: spent,
+      });
+      if (!guard.ok) return park(guard.reason);
+
+      if (cfg.dryRun) {
+        if (!row) await deps.store.insertRow({ ...base, buyer_input: buyerInput, est_cost: est!, error: "dry-run：未采购", updated_at: now() });
+        else await deps.store.updateRow(remote.tradeNo, { buyer_input: buyerInput, est_cost: est!, error: "dry-run：未采购", updated_at: now() });
+        sum.skipped++;
+        log(`16688 dry-run 订单 ${remote.tradeNo} 商品 ${remote.goodsNo} 预估 ¥${(est! / 100).toFixed(2)}，未采购`);
+        return;
+      }
+
+      // 采购前落库占位（幂等核心）：新行 INSERT OR IGNORE，旧行条件更新抢占
+      const claim: Partial<Shop16688Row> = {
+        goods_no: remote.goodsNo, product_id: mapping.productId, option_id: mapping.optionId,
+        quantity: remote.quantity, buyer_input: buyerInput, est_cost: est!, status: "purchasing", error: "", updated_at: now(),
+      };
+      const claimed = row
+        ? await deps.store.updateRowIf(remote.tradeNo, ["seen", "parked"], claim)
+        : await deps.store.insertRow({ ...base, ...claim } as Shop16688Row);
+      if (!claimed) { sum.skipped++; return; } // 并发轮询已抢占
+      row = { ...base, ...claim } as Shop16688Row;
+      await deps.store.createInternalOrder({
+        orderNo: row.internal_order_no, productId: mapping.productId,
+        productName: `[16688] ${product.name}`, optionId: mapping.optionId,
+        quantity: remote.quantity, buyerInput, tradeNo: remote.tradeNo,
+      });
+    }
+
+    if (!row) { sum.skipped++; return; }
+    const mapping = cfg.mapping[row.goods_no];
+
+    // 采购/查询上游（delivered_content 阶段已拿到内容，跳过采购）
+    if (row.status === "purchasing") {
+      const out = await deps.fulfill(row.internal_order_no);
+      if (out.state === "pending") {
+        await deps.store.updateRow(row.trade_no, { error: out.error || "上游处理中", updated_at: now() });
+        sum.purchasing++;
+        return;
+      }
+      if (out.state === "failed") {
+        const error = out.error || "上游采购失败";
+        await deps.store.updateRow(row.trade_no, { status: "needs_manual", error, updated_at: now() });
+        deps.notify("needs_manual", { ...row, status: "needs_manual", error }, error);
+        sum.parked++;
+        return;
+      }
+      row = { ...row, status: "delivered_content", delivery_content: out.content, actual_cost: out.costCents || row.est_cost, error: "" };
+      await deps.store.updateRow(row.trade_no, {
+        status: "delivered_content", delivery_content: out.content,
+        actual_cost: row.actual_cost, error: "", updated_at: now(),
+      });
+    }
+
+    // 交付到 16688
+    if (row.status === "delivered_content") {
+      try {
+        if (mapping?.delivery === "card" && !row.card_added) {
+          await deps.client.addCard(row.goods_no, row.delivery_content);
+          row = { ...row, card_added: 1 };
+          await deps.store.updateRow(row.trade_no, { card_added: 1, updated_at: now() });
+        }
+        await deps.client.deliver(row.trade_no);
+      } catch (e: any) {
+        const msg = String(e?.message || e);
+        // 卡密 add 不确定：可能已入库，重加会多出一张可售卡 → 停下转人工
+        // deliver 不确定/失败：可安全重试，保持 delivered_content 下轮再试
+        const addUncertain = mapping?.delivery === "card" && e instanceof Shop16688ApiError && e.uncertain && /stockSecretBatch/.test(msg);
+        if (addUncertain) {
+          await deps.store.updateRow(row.trade_no, { status: "needs_manual", error: `卡密添加结果不确定，禁止自动重加：${msg}`, updated_at: now() });
+          deps.notify("needs_manual", row, "卡密添加结果不确定，已停下转人工（内容在本站后台）");
+          sum.parked++;
+        } else {
+          await deps.store.updateRow(row.trade_no, { error: `交付 16688 失败，下轮重试：${msg}`, updated_at: now() });
+          sum.purchasing++;
+        }
+        return;
+      }
+      await deps.store.updateRow(row.trade_no, { status: "delivered", error: "", updated_at: now() });
+      sum.delivered++;
+      deps.notify("delivered", { ...row, status: "delivered" },
+        mapping?.delivery === "card" ? "已加卡密并标记发货" : "已采购并标记发货；人工发货商品内容未经 API 给买家，需按商品描述联系买家（内容在本站后台）");
+    }
+  };
+
+  // 1) 先推进在途订单（采购中/待交付），不依赖列表接口
+  const inFlight = await deps.store.listInFlight(20);
+  const seenTrades = new Set<string>();
+  for (const row of inFlight) {
+    seenTrades.add(row.trade_no);
+    await handle({
+      tradeNo: row.trade_no, goodsNo: row.goods_no, quantity: row.quantity,
+      statusText: "", buyerInput: row.buyer_input, raw: {},
+    }).catch((e) => sum.errors.push(`${row.trade_no}: ${e?.message || e}`));
+  }
+
+  // 2) 拉取待发货列表处理新订单
+  let orders: RemoteOrder[] = [];
+  try {
+    orders = await deps.client.listOrders(cfg.pendingStatus, Math.floor((now() - 7 * 24 * 3600_000) / 1000));
+  } catch (e: any) {
+    sum.errors.push(`拉取订单列表失败：${e?.message || e}`);
+    return sum;
+  }
+  for (const o of orders) {
+    if (seenTrades.has(o.tradeNo)) continue;
+    if (!cfg.pendingStatus && !isPendingText(o.statusText)) { sum.skipped++; continue; }
+    await handle(o).catch((e) => sum.errors.push(`${o.tradeNo}: ${e?.message || e}`));
+  }
+  return sum;
+}

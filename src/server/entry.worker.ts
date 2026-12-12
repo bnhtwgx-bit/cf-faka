@@ -6,6 +6,7 @@ import { expireOrders, pollPendingPayments } from "./services/order";
 import { cleanupRateLimits } from "./services/ratelimit";
 import { processUpstreamQueue } from "./services/fulfill";
 import { syncDueSources } from "./services/upstream";
+import { pollShop16688 } from "./services/shop16688";
 
 interface Env {
   DB: D1Database;
@@ -81,5 +82,6 @@ export default {
     await cleanupRateLimits(platform.db);
     await processUpstreamQueue(platform);
     await syncDueSources(platform);
+    await pollShop16688(platform).catch((e) => console.error("16688 poll", e));
   },
 } satisfies ExportedHandler<Env>;

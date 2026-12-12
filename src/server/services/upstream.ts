@@ -2,6 +2,7 @@ import type { Platform } from "../platform";
 import { adapterFor } from "../upstream";
 import type { UpstreamItem } from "../upstream/types";
 import { now } from "./util";
+import { stripDangerousHtml } from "./sanitize";
 
 export interface SourceRow {
   id: number; name: string; type: string; base_url: string; credentials: string; markup_type: string; markup_value: number;
@@ -99,7 +100,7 @@ export async function importItems(platform: Platform, src: SourceRow, refs: stri
     const r = await db.run(
       `INSERT INTO products (category_id, name, summary, description, cover, price, original_price, delivery_type, min_qty, max_qty, input_label, sort, enabled, created_at, updated_at)
        VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
-      [categoryId, it.name, it.summary, it.description, it.cover, markupPrice(src, it.cost), it.min_qty, it.max_qty, it.input_label, ts, ts],
+      [categoryId, it.name, it.summary, stripDangerousHtml(it.description || ""), it.cover, markupPrice(src, it.cost), it.min_qty, it.max_qty, it.input_label, ts, ts],
     );
     await db.run(
       `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)

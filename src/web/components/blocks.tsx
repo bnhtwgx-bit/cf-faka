@@ -9,6 +9,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty } from "@/components/common";
+import { SafeHtml } from "@/components/safe-html";
 import { yuan } from "@/lib/api";
 import {
   blockMeta, type Block, type FeaturesProps, type HeroProps, type HtmlProps, type ImagesProps, type NoticeProps, type ProductsProps, type RichTextProps,
@@ -176,14 +177,14 @@ function NoticeBlock({ p }: { p: NoticeProps }) {
     return (
       <div className="bg-primary text-primary-foreground flex gap-3 rounded-lg px-4 py-3">
         <Megaphone className="mt-0.5 size-5 shrink-0" />
-        <div className="prose-content text-sm" dangerouslySetInnerHTML={{ __html: html }} />
+        <SafeHtml className="prose-content text-sm" html={html} />
       </div>
     );
   return (
     <Card>
       <CardContent className="flex gap-3">
         <Megaphone className="text-muted-foreground mt-0.5 size-5 shrink-0" />
-        <div className="prose-content text-sm" dangerouslySetInnerHTML={{ __html: html }} />
+        <SafeHtml className="prose-content text-sm" html={html} />
       </CardContent>
     </Card>
   );
@@ -370,7 +371,7 @@ function FeaturesBlock({ p }: { p: FeaturesProps }) {
 /* ------------------------------- 图文 ------------------------------- */
 
 function RichTextBlock({ p }: { p: RichTextProps }) {
-  const body = <div className={cn("prose-content rich-text", p.align === "center" && "text-center")} dangerouslySetInnerHTML={{ __html: p.html }} />;
+  const body = <SafeHtml className={cn("prose-content rich-text", p.align === "center" && "text-center")} html={p.html} />;
   return p.card ? <Card><CardContent>{body}</CardContent></Card> : body;
 }
 

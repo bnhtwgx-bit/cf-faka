@@ -249,4 +249,26 @@ export const MIGRATIONS: string[][] = [
     )`,
     `CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)`,
   ],
+  // v6：16688 自动发货（trade_no 主键防重复采购；采购前落库占位）
+  [
+    `CREATE TABLE IF NOT EXISTS shop16688_orders (
+      trade_no TEXT PRIMARY KEY,
+      goods_no TEXT NOT NULL DEFAULT '',
+      product_id INTEGER NOT NULL DEFAULT 0,
+      option_id INTEGER NOT NULL DEFAULT 0,
+      quantity INTEGER NOT NULL DEFAULT 1,
+      buyer_input TEXT NOT NULL DEFAULT '',
+      internal_order_no TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'seen',
+      est_cost INTEGER NOT NULL DEFAULT 0,
+      actual_cost INTEGER NOT NULL DEFAULT 0,
+      delivery_content TEXT NOT NULL DEFAULT '',
+      card_added INTEGER NOT NULL DEFAULT 0,
+      error TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_shop16688_status ON shop16688_orders(status, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_shop16688_created ON shop16688_orders(created_at)`,
+  ],
 ];

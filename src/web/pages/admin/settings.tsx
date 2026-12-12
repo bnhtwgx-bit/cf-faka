@@ -85,6 +85,31 @@ export default function SettingsPage() {
       </Card>
       <Card>
         <CardHeader>
+          <CardTitle>16688 自动发货</CardTitle>
+          <CardDescription>
+            轮询 16688 待发货订单，按映射表向上游采购并交付。默认关闭；开启后先保持 dry-run
+            只记录不采购，核对订单解析无误后再关 dry-run。App Secret 在 16688 后台「开放平台」获取，
+            只存本站数据库、不回显。映射为 JSON：{"{"}"16688商品编号": {"{"}"product_id": 本站商品ID, "option_id": 0, "delivery": "manual"{"}"}{"}"}；
+            delivery=card 表示加卡密交付（商品须为卡密类型），manual 只标记发货、内容需联系买家。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4 sm:grid-cols-2">
+          <div className="flex items-center gap-3">
+            <Switch checked={s.shop16688_enabled === "1"} onCheckedChange={(v) => setS({ ...s, shop16688_enabled: v ? "1" : "0" })} />开启自动发货轮询
+          </div>
+          <div className="flex items-center gap-3">
+            <Switch checked={s.shop16688_dry_run !== "0"} onCheckedChange={(v) => setS({ ...s, shop16688_dry_run: v ? "1" : "0" })} />dry-run（只记录不采购）
+          </div>
+          <Field label="App ID"><Input value={s.shop16688_app_id} onChange={set("shop16688_app_id")} /></Field>
+          <Field label="App Secret" hint="已设置时显示掩码，不修改请勿改动"><Input type="password" value={s.shop16688_secret} onChange={set("shop16688_secret")} /></Field>
+          <Field label="单笔成本上限（分）"><Input type="number" value={s.shop16688_max_cost_cents} onChange={set("shop16688_max_cost_cents")} /></Field>
+          <Field label="每日采购上限（分）"><Input type="number" value={s.shop16688_daily_cap_cents} onChange={set("shop16688_daily_cap_cents")} /></Field>
+          <Field label="待发货 status 取值" hint="留空则按状态文本过滤；填数字则传给 order/list"><Input value={s.shop16688_pending_status} onChange={set("shop16688_pending_status")} /></Field>
+          <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.shop16688_mapping} onChange={set("shop16688_mapping")} placeholder='{"G59485522":{"product_id":1,"delivery":"manual"}}' /></Field>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
           <CardTitle>防爆破</CardTitle>
           <CardDescription>
             始终开启，与是否开启人机验证无关。在设定时间内失败次数达到上限后，对应的 IP（以及被查询的订单号/邮箱、被尝试的管理员用户名）会被锁定一段时间。

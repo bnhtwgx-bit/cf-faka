@@ -13,6 +13,7 @@ import { hit, keyOf, lockedFor, lockMessage, reset, rules } from "../services/ra
 import { changeBalance, newApiKey, supplyPrice } from "../services/supply";
 import { CHANNEL_TYPES, NOTIFY_EVENTS, sendToChannel } from "../services/notify";
 import { describeProduct, loadOptions, stockIndex } from "../services/catalog";
+import { stripDangerousHtml } from "../services/sanitize";
 import { importItems, markupPrice, syncSource, testSource, type SourceRow } from "../services/upstream";
 import { adapterFor, cleanConfig, getPlugin, pluginList } from "../upstream";
 
@@ -205,7 +206,7 @@ admin.post("/products", async (c) => {
     category_id: toInt(b.category_id),
     name: String(b.name),
     summary: String(b.summary || ""),
-    description: String(b.description || ""),
+    description: stripDangerousHtml(String(b.description || "")),
     cover: String(b.cover || ""),
     price: toInt(b.price),
     original_price: toInt(b.original_price),
@@ -213,7 +214,7 @@ admin.post("/products", async (c) => {
     manual_stock: toInt(b.manual_stock),
     min_qty: Math.max(1, toInt(b.min_qty, 1)),
     max_qty: Math.max(0, toInt(b.max_qty)),
-    buy_prompt: String(b.buy_prompt || ""),
+    buy_prompt: stripDangerousHtml(String(b.buy_prompt || "")),
     wholesale: String(b.wholesale || ""),
     input_label: String(b.input_label || ""),
     sort: toInt(b.sort),
@@ -432,11 +433,15 @@ admin.get("/settings", async (c) => {
   const s = await getSettings(c.get("platform").db);
   const out: Record<string, string> = {};
   for (const k of Object.keys(DEFAULT_SETTINGS)) out[k] = (s as any)[k];
+  // 16688 secret 不回显明文；前端回传掩码表示不修改
+  if (out.shop16688_secret) out.shop16688_secret = "********";
   return c.json(out);
 });
 
 admin.post("/settings", async (c) => {
-  await saveSettings(c.get("platform").db, await c.req.json());
+  const body = await c.req.json();
+  if (body.shop16688_secret === "********") delete body.shop16688_secret;
+  await saveSettings(c.get("platform").db, body);
   return c.json({ ok: true });
 });
 
