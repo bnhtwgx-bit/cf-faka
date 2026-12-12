@@ -39,6 +39,8 @@ export interface Shop16688Mapping {
   delivery: "manual" | "card";
   /** 该商品单笔成本上限（分），覆盖全局上限 */
   maxCostCents?: number;
+  /** 16688 售价（分/件）；差价护栏用。缺失/非法 = fail-closed 挂起，绝不采购 */
+  salePriceCents?: number;
 }
 
 export interface Shop16688Config {
@@ -53,6 +55,8 @@ export interface Shop16688Config {
   dailyCapCents: number;
   /** order/list 的待发货 status 取值，空 = 不传、按状态文本过滤 */
   pendingStatus: string;
+  /** 最小毛利率（%）：预估进价须 <= 售价×(1-该值%) 才采购，默认 10 */
+  minMarginPercent: number;
 }
 
 const toInt = (v: unknown, def = 0) => {
@@ -74,11 +78,13 @@ export function parseShop16688Config(s: Record<string, string>): { config: Shop1
         if (!goodsNo || productId <= 0) { errors.push(`映射 ${goodsNo || "(空)"} 缺少有效的 product_id`); continue; }
         const delivery = v?.delivery === "card" ? "card" : "manual";
         const max = toInt(v?.max_cost_cents ?? v?.maxCostCents);
+        const sale = toInt(v?.sale_price_cents ?? v?.salePriceCents);
         mapping[goodsNo] = {
           productId,
           optionId: Math.max(0, toInt(v?.option_id ?? v?.optionId)),
           delivery,
           ...(max > 0 ? { maxCostCents: max } : {}),
+          ...(sale > 0 ? { salePriceCents: sale } : {}),
         };
       }
     } catch (e: any) {
@@ -94,12 +100,18 @@ export function parseShop16688Config(s: Record<string, string>): { config: Shop1
     maxCostCents: toInt(s.shop16688_max_cost_cents, 20000),
     dailyCapCents: toInt(s.shop16688_daily_cap_cents, 50000),
     pendingStatus: (s.shop16688_pending_status || "").trim(),
+    minMarginPercent: (() => {
+      const n = parseFloat(String(s.shop16688_min_margin_percent ?? "").trim());
+      return Number.isFinite(n) ? n : 10;
+    })(),
   };
   if (config.enabled) {
     if (!config.appId || !config.secret) errors.push("已开启但未填写 app_id / secret");
     if (!Object.keys(mapping).length) errors.push("已开启但映射表为空");
     if (config.maxCostCents <= 0) errors.push("单笔成本上限必须大于 0");
     if (config.dailyCapCents <= 0) errors.push("每日采购上限必须大于 0");
+    if (!(config.minMarginPercent >= 0 && config.minMarginPercent < 100))
+      errors.push("最小毛利率 shop16688_min_margin_percent 须在 0（含）到 100（不含）之间");
   }
   return { config, errors };
 }
@@ -286,6 +298,10 @@ export function guardCheck(input: {
   maxCostCents: number;
   dailyCapCents: number;
   dailySpentCents: number;
+  /** 本单 16688 售价合计（分，单价×数量）；缺失/非法 = fail-closed 挂起 */
+  saleTotalCents?: number | null;
+  /** 最小毛利率（%），默认 10 */
+  minMarginPercent?: number;
 }): GuardResult {
   if (input.estCostCents === null || input.estCostCents <= 0)
     return { ok: false, reason: "无法预估采购成本（无可用货源绑定或进价为 0），转人工", retryLater: false };
@@ -293,6 +309,18 @@ export function guardCheck(input: {
     return { ok: false, reason: `预估成本 ¥${(input.estCostCents / 100).toFixed(2)} 超过单笔上限 ¥${(input.maxCostCents / 100).toFixed(2)}，转人工`, retryLater: false };
   if (input.dailySpentCents + input.estCostCents > input.dailyCapCents)
     return { ok: false, reason: `今日已采购 ¥${(input.dailySpentCents / 100).toFixed(2)}，加上本单超过每日上限 ¥${(input.dailyCapCents / 100).toFixed(2)}，明日再试`, retryLater: true };
+  // 差价护栏：确保有差价再采购。售价未配置一律挂起（fail-closed），提示补映射 sale_price_cents。
+  const margin = input.minMarginPercent ?? 10;
+  if (!input.saleTotalCents || input.saleTotalCents <= 0)
+    return { ok: false, reason: "映射未配置 sale_price_cents（16688 售价，分/件），无法校验差价，已挂起，请补配置后重试", retryLater: false };
+  const costCeiling = Math.floor((input.saleTotalCents * (100 - margin)) / 100);
+  if (input.estCostCents > costCeiling)
+    return {
+      ok: false,
+      reason: `差价不足：预估进价 ¥${(input.estCostCents / 100).toFixed(2)}，售价 ¥${(input.saleTotalCents / 100).toFixed(2)}，` +
+        `最小毛利率 ${margin}% 要求进价 ≤ ¥${(costCeiling / 100).toFixed(2)}，已挂起不采购`,
+      retryLater: false,
+    };
   return { ok: true };
 }
 
@@ -356,7 +384,7 @@ export interface Shop16688Deps {
   /** 预估成本（分），null = 无法预估 */
   estimateCost: (productId: number, optionId: number, quantity: number) => Promise<number | null>;
   productInfo: (productId: number) => Promise<{ name: string; inputLabel: string; deliveryType: string } | null>;
-  notify: (kind: "parked" | "needs_manual" | "delivered", row: Shop16688Row, detail: string) => void;
+  notify: (kind: "parked" | "needs_manual" | "delivered" | "warning", row: Shop16688Row, detail: string) => void;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -425,6 +453,8 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
         maxCostCents: mapping.maxCostCents ?? cfg.maxCostCents,
         dailyCapCents: cfg.dailyCapCents,
         dailySpentCents: spent,
+        saleTotalCents: mapping.salePriceCents ? mapping.salePriceCents * remote.quantity : null,
+        minMarginPercent: cfg.minMarginPercent,
       });
       if (!guard.ok) return park(guard.reason);
 
@@ -472,6 +502,15 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
         return;
       }
       row = { ...row, status: "delivered_content", delivery_content: out.content, actual_cost: out.costCents || row.est_cost, error: "" };
+      // 差价护栏复核：预估达标但实际采购成本超线（货源切换变贵）——货已买无法退，发告警让店主知道
+      if (mapping?.salePriceCents && row.actual_cost > 0) {
+        const saleTotal = mapping.salePriceCents * row.quantity;
+        const ceiling = Math.floor((saleTotal * (100 - cfg.minMarginPercent)) / 100);
+        if (row.actual_cost > ceiling)
+          deps.notify("warning", row,
+            `实际采购成本 ¥${(row.actual_cost / 100).toFixed(2)} 超过差价护栏线 ¥${(ceiling / 100).toFixed(2)}` +
+            `（售价 ¥${(saleTotal / 100).toFixed(2)}、最小毛利率 ${cfg.minMarginPercent}%），货已采购无法退回，请核对货源进价`);
+      }
       await deps.store.updateRow(row.trade_no, {
         status: "delivered_content", delivery_content: out.content,
         actual_cost: row.actual_cost, error: "", updated_at: now(),

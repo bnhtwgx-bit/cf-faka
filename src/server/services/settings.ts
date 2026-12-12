@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   shop16688_max_cost_cents: "20000",
   shop16688_daily_cap_cents: "50000",
   shop16688_pending_status: "",
+  shop16688_min_margin_percent: "10",
   // 防爆破（始终开启，可调整频率）
   rl_query_rpm: "20",
   rl_query_max_fails: "5",

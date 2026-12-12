@@ -34,12 +34,21 @@ test("配置：默认关 + 默认 dry-run；开启缺密钥/映射时报错", ()
   assert.ok(bad.errors.length >= 2);
   const ok = parseShop16688Config({
     shop16688_enabled: "1", shop16688_dry_run: "0", shop16688_app_id: "a", shop16688_secret: "s",
-    shop16688_mapping: '{"G1":{"product_id":7,"delivery":"card","max_cost_cents":1000}}',
+    shop16688_mapping: '{"G1":{"product_id":7,"delivery":"card","max_cost_cents":1000,"sale_price_cents":16900}}',
   });
   assert.deepEqual(ok.errors, []);
   assert.equal(ok.config.dryRun, false);
   assert.equal(ok.config.mapping.G1.delivery, "card");
   assert.equal(ok.config.mapping.G1.maxCostCents, 1000);
+  assert.equal(ok.config.mapping.G1.salePriceCents, 16900);
+  assert.equal(ok.config.minMarginPercent, 10, "最小毛利率默认 10");
+  const margin = parseShop16688Config({ shop16688_min_margin_percent: "25" });
+  assert.equal(margin.config.minMarginPercent, 25);
+  const badMargin = parseShop16688Config({
+    shop16688_enabled: "1", shop16688_app_id: "a", shop16688_secret: "s",
+    shop16688_mapping: '{"G1":{"product_id":7}}', shop16688_min_margin_percent: "100",
+  });
+  assert.ok(badMargin.errors.some((e) => e.includes("毛利率")));
   const badJson = parseShop16688Config({ shop16688_mapping: "{oops" });
   assert.ok(badJson.errors.some((e) => e.includes("JSON")));
 });
@@ -47,11 +56,11 @@ test("配置：默认关 + 默认 dry-run；开启缺密钥/映射时报错", ()
 test("护栏：成本未知/超单笔/超每日上限分别拦截", () => {
   assert.equal(guardCheck({ estCostCents: null, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 0 }).ok, false);
   assert.equal(guardCheck({ estCostCents: 0, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 0 }).ok, false);
-  assert.equal(guardCheck({ estCostCents: 101, maxCostCents: 100, dailyCapCents: 1000, dailySpentCents: 0 }).ok, false);
-  const daily = guardCheck({ estCostCents: 60, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50 });
+  assert.equal(guardCheck({ estCostCents: 101, maxCostCents: 100, dailyCapCents: 1000, dailySpentCents: 0, saleTotalCents: 100000 }).ok, false);
+  const daily = guardCheck({ estCostCents: 60, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50, saleTotalCents: 100000 });
   assert.equal(daily.ok, false);
   assert.equal(daily.retryLater, true);
-  assert.equal(guardCheck({ estCostCents: 50, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50 }).ok, true);
+  assert.equal(guardCheck({ estCostCents: 50, maxCostCents: 100, dailyCapCents: 100, dailySpentCents: 50, saleTotalCents: 1000 }).ok, true);
 });
 
 test("上海日界与内部订单号确定性", () => {
@@ -110,8 +119,8 @@ function fakeDeps(over = {}) {
 
 const cfg = (over = {}) => ({
   enabled: true, dryRun: false, appId: "a", secret: "s",
-  mapping: { G1: { productId: 7, optionId: 0, delivery: "manual" } },
-  maxCostCents: 20000, dailyCapCents: 50000, pendingStatus: "", ...over,
+  mapping: { G1: { productId: 7, optionId: 0, delivery: "manual", salePriceCents: 10000 } },
+  maxCostCents: 20000, dailyCapCents: 50000, pendingStatus: "", minMarginPercent: 10, ...over,
 });
 
 test("全流程：采购→标记发货，重复轮询不重复采购", async () => {
@@ -186,7 +195,7 @@ test("card 模式：加卡后 deliver 失败，下轮只重试 deliver 不重复
     calls.deliver.push(t);
     if (failDeliver) throw new Shop16688ApiError("16688 接口报错（/openApi/order/deliver，code=500）：繁忙", false);
   };
-  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card" } } });
+  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card", salePriceCents: 10000 } } });
   await processShop16688(c, deps);
   assert.equal(rows.get("T1").status, "delivered_content");
   assert.equal(calls.addCard.length, 1);
@@ -200,7 +209,7 @@ test("card 模式：加卡后 deliver 失败，下轮只重试 deliver 不重复
 test("card 模式：加卡结果不确定 → needs_manual 且不再重试", async () => {
   const err = new Shop16688ApiError("16688 请求失败（/openApi/stockSecretBatch/add）：TimeoutError", true);
   const { rows, calls, deps } = fakeDeps({ addCardError: err });
-  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card" } } });
+  const c = cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "card", salePriceCents: 10000 } } });
   await processShop16688(c, deps);
   assert.equal(rows.get("T1").status, "needs_manual");
   await processShop16688(c, deps);
@@ -215,4 +224,58 @@ test("数字状态且未配置 pendingStatus：跳过不处理", async () => {
   assert.equal(s.skipped, 1);
   assert.equal(rows.size, 0);
   assert.equal(calls.fulfill, 0);
+});
+
+/* ---------------- 差价护栏 ---------------- */
+
+test("差价护栏：毛利不足挂起不采购", async () => {
+  // 售价 ¥100、毛利率 10% → 进价须 ≤¥90；预估 ¥95 → 挂起
+  const { rows, calls, deps } = fakeDeps({ est: 9500 });
+  const s = await processShop16688(cfg(), deps);
+  assert.equal(rows.get("T1").status, "parked");
+  assert.match(rows.get("T1").error, /差价不足/);
+  assert.equal(calls.fulfill, 0, "差价不足绝不采购");
+  assert.equal(s.delivered, 0);
+  assert.ok(calls.notify.some(([k]) => k === "parked"));
+});
+
+test("差价护栏：刚好达标放行（进价 = 售价×90%）", async () => {
+  const { rows, calls, deps } = fakeDeps({ est: 9000 });
+  const s = await processShop16688(cfg(), deps);
+  assert.equal(s.delivered, 1);
+  assert.equal(rows.get("T1").status, "delivered");
+  assert.equal(calls.fulfill, 1);
+  // guardCheck 边界：9000 达标、9001 不达标
+  const base = { maxCostCents: 20000, dailyCapCents: 50000, dailySpentCents: 0, saleTotalCents: 10000, minMarginPercent: 10 };
+  assert.equal(guardCheck({ ...base, estCostCents: 9000 }).ok, true);
+  assert.equal(guardCheck({ ...base, estCostCents: 9001 }).ok, false);
+});
+
+test("差价护栏：缺 sale_price_cents fail-closed 挂起", async () => {
+  const { rows, calls, deps } = fakeDeps();
+  const s = await processShop16688(cfg({ mapping: { G1: { productId: 7, optionId: 0, delivery: "manual" } } }), deps);
+  assert.equal(rows.get("T1").status, "parked");
+  assert.match(rows.get("T1").error, /sale_price_cents/);
+  assert.equal(calls.fulfill, 0, "缺售价绝不采购");
+  assert.equal(s.delivered, 0);
+  // dry-run 同样挂起记录（seen），不采购
+  const d = fakeDeps();
+  await processShop16688(cfg({ dryRun: true, mapping: { G1: { productId: 7, optionId: 0, delivery: "manual" } } }), d.deps);
+  assert.equal(d.calls.fulfill, 0);
+  assert.match(d.rows.get("T1").error, /sale_price_cents/);
+});
+
+test("差价护栏：数量按售价合计校验；实际成本超线发告警", async () => {
+  // 2 件：售价合计 ¥200，进价线 ¥180；预估 ¥170 放行，但实际 ¥190 超线 → warning 通知、仍交付
+  const orders = [{ tradeNo: "T1", goodsNo: "G1", quantity: 2, statusText: "待发货", buyerInput: "", raw: {} }];
+  const { rows, calls, deps } = fakeDeps({
+    orders, est: 17000,
+    fulfillOutcome: { state: "delivered", content: "CARD-XYZ", costCents: 19000, error: "" },
+  });
+  const s = await processShop16688(cfg(), deps);
+  assert.equal(s.delivered, 1);
+  assert.equal(rows.get("T1").status, "delivered");
+  const warn = calls.notify.find(([k]) => k === "warning");
+  assert.ok(warn, "实际成本超线必须告警");
+  assert.match(warn[2], /实际采购成本/);
 });

@@ -91,6 +91,8 @@ export default function SettingsPage() {
             只记录不采购，核对订单解析无误后再关 dry-run。App Secret 在 16688 后台「开放平台」获取，
             只存本站数据库、不回显。映射为 JSON：{"{"}"16688商品编号": {"{"}"product_id": 本站商品ID, "option_id": 0, "delivery": "manual"{"}"}{"}"}；
             delivery=card 表示加卡密交付（商品须为卡密类型），manual 只标记发货、内容需联系买家。
+            每条映射必须填 sale_price_cents（16688 售价，分/件）：差价护栏要求预估进价 ≤ 售价×(1−最小毛利率) 才采购，
+            没填售价或差价不足一律挂起不采购。
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -104,8 +106,9 @@ export default function SettingsPage() {
           <Field label="App Secret" hint="已设置时显示掩码，不修改请勿改动"><Input type="password" value={s.shop16688_secret} onChange={set("shop16688_secret")} /></Field>
           <Field label="单笔成本上限（分）"><Input type="number" value={s.shop16688_max_cost_cents} onChange={set("shop16688_max_cost_cents")} /></Field>
           <Field label="每日采购上限（分）"><Input type="number" value={s.shop16688_daily_cap_cents} onChange={set("shop16688_daily_cap_cents")} /></Field>
+          <Field label="最小毛利率（%）" hint="预估进价须 ≤ 售价×(1−该值%) 才采购，默认 10"><Input type="number" value={s.shop16688_min_margin_percent} onChange={set("shop16688_min_margin_percent")} /></Field>
           <Field label="待发货 status 取值" hint="留空则按状态文本过滤；填数字则传给 order/list"><Input value={s.shop16688_pending_status} onChange={set("shop16688_pending_status")} /></Field>
-          <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.shop16688_mapping} onChange={set("shop16688_mapping")} placeholder='{"G59485522":{"product_id":1,"delivery":"manual"}}' /></Field>
+          <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.shop16688_mapping} onChange={set("shop16688_mapping")} placeholder='{"G59485522":{"product_id":1,"delivery":"manual","sale_price_cents":16900}}' /></Field>
         </CardContent>
       </Card>
       <Card>

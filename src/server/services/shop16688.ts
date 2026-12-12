@@ -124,14 +124,15 @@ export async function pollShop16688(platform: Platform): Promise<Shop16688Summar
       return p ? { name: p.name, inputLabel: p.input_label || "", deliveryType: p.delivery_type } : null;
     },
     notify(kind, row, detail) {
-      notify(platform, kind === "delivered" ? "order_paid" : kind === "needs_manual" ? "upstream_failed" : "manual_pending", {
+      notify(platform, kind === "delivered" ? "order_paid" : kind === "needs_manual" || kind === "warning" ? "upstream_failed" : "manual_pending", {
         product_id: row.product_id || undefined,
-        title: kind === "delivered" ? "16688 订单已自动发货" : kind === "needs_manual" ? "16688 订单需要人工处理" : "16688 订单已挂起",
+        title: kind === "delivered" ? "16688 订单已自动发货" : kind === "warning" ? "16688 订单实际成本超差价护栏" : kind === "needs_manual" ? "16688 订单需要人工处理" : "16688 订单已挂起",
         lines: [
           ["16688 订单", row.trade_no],
           ["16688 商品", row.goods_no],
           ["数量", String(row.quantity)],
           ["预估成本", `¥${(row.est_cost / 100).toFixed(2)}`],
+          ...(row.actual_cost ? [["实际成本", `¥${(row.actual_cost / 100).toFixed(2)}`] as [string, string]] : []),
           ["说明", detail],
         ],
         link: row.internal_order_no ? `/admin/orders?keyword=${row.internal_order_no}` : "/admin/settings",
