@@ -311,3 +311,27 @@ test("fetch 绑定：传入裸全局 fetch（Workers 需 this=globalThis）不�
   const client = new Shop16688Client({ appId: "a", secret: "s" }, workersLikeFetch, "https://example.invalid");
   assert.deepEqual(await client.call("/openApi/order/list"), []);
 });
+
+test("order/list 参数变体：首变体空、次变体有单则采用；全空留原始摘要", async () => {
+  let n = 0;
+  const fakeFetch = async () => {
+    n++;
+    const body = n === 1
+      ? { code: 0, data: { total: 0, list: [] } }
+      : { code: 0, data: { total: 1, list: [{ trade_no: "FF1", goods_no: "G1", status: "已发货" }] } };
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  const client = new Shop16688Client({ appId: "a", secret: "s" }, fakeFetch, "https://example.invalid");
+  const orders = await client.listOrders("", 1700000000);
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].tradeNo, "FF1");
+  assert.equal(client.lastListSummary.rawCount, 1);
+  assert.deepEqual(client.lastListSummary.params, ["page", "page_size"]);
+
+  const empty = new Shop16688Client({ appId: "a", secret: "s" },
+    async () => new Response(JSON.stringify({ code: 0, msg: "ok", data: { total: 0, records: [] } }), { status: 200 }),
+    "https://example.invalid");
+  assert.deepEqual(await empty.listOrders("", 1700000000), []);
+  assert.equal(empty.lastListSummary.rawCount, 0);
+  assert.equal(empty.lastListSummary.total, 0);
+});

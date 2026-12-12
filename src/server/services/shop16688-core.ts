@@ -215,18 +215,31 @@ export function parseRemoteOrder(o: Record<string, any>): RemoteOrder | null {
   };
 }
 
+function findOrderArray(data: any, depth = 0): any[] {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== "object" || depth > 3) return [];
+  for (const k of ["list", "rows", "items", "orders", "records", "data", "result"]) {
+    const v = data[k];
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === "object") { const r = findOrderArray(v, depth + 1); if (r.length) return r; }
+  }
+  return [];
+}
 export function extractOrders(data: unknown): RemoteOrder[] {
-  const list: any[] = Array.isArray(data)
-    ? data
-    : Array.isArray((data as any)?.list) ? (data as any).list
-    : Array.isArray((data as any)?.rows) ? (data as any).rows
-    : Array.isArray((data as any)?.items) ? (data as any).items
-    : Array.isArray((data as any)?.data) ? (data as any).data
-    : [];
-  return list.map(parseRemoteOrder).filter((x): x is RemoteOrder => !!x);
+  return findOrderArray(data).map(parseRemoteOrder).filter((x): x is RemoteOrder => !!x);
+}
+/** 诊断用原始响应摘要：只含结构/计数，不含买家信息与交付内容 */
+export function summarizeListResponse(data: unknown, params: Record<string, unknown>): Record<string, unknown> {
+  const d: any = data as any;
+  const arr = findOrderArray(d);
+  const keys = d && typeof d === "object" && !Array.isArray(d) ? Object.keys(d).slice(0, 20) : [];
+  const firstKeys = arr[0] && typeof arr[0] === "object" ? Object.keys(arr[0]).slice(0, 30) : [];
+  const total = d?.total ?? d?.count ?? d?.total_count ?? d?.pagination?.total ?? d?.data?.total ?? null;
+  return { params: Object.keys(params), dataType: Array.isArray(d) ? "array" : typeof d, keys, total, rawCount: arr.length, firstKeys };
 }
 
 export interface Shop16688ClientLike {
+  lastListSummary?: Record<string, unknown> | null;
   listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]>;
   orderInfo(tradeNo: string): Promise<RemoteOrder | null>;
   deliver(tradeNo: string): Promise<void>;
@@ -234,6 +247,7 @@ export interface Shop16688ClientLike {
 }
 
 export class Shop16688Client implements Shop16688ClientLike {
+  lastListSummary: Record<string, unknown> | null = null;
   private cfg: { appId: string; secret: string };
   private fetchFn: typeof fetch;
   private base: string;
@@ -282,15 +296,33 @@ export class Shop16688Client implements Shop16688ClientLike {
   }
 
   async listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]> {
-    const all: RemoteOrder[] = [];
-    for (let page = 1; page <= 5; page++) {
-      const params: Record<string, unknown> = { page_no: page, page_size: 50, start_time: sinceSec };
-      if (pendingStatus) params.status = /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus;
-      const batch = extractOrders(await this.call("/openApi/order/list", params));
-      all.push(...batch);
-      if (batch.length < 50) break;
+    // 实测 listed=0 无报错：疑 start_time 格式（epoch 秒 vs 日期串）或分页参数名不对被服务端
+    // 当过滤条件吞掉。依次试参数变体，首个有单的为准；全空则留原始响应摘要进诊断。
+    const fmt = (sec: number) => new Date((sec + 8 * 3600) * 1000).toISOString().slice(0, 19).replace("T", " ");
+    const status = pendingStatus ? { status: /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus } : {};
+    const variants: Array<(page: number) => Record<string, unknown>> = [
+      (page) => ({ page_no: page, page_size: 50, ...status }),
+      (page) => ({ page, page_size: 50, ...status }),
+      (page) => ({ page_no: page, page_size: 50, start_time: fmt(sinceSec), end_time: fmt(Math.floor(Date.now() / 1000)), ...status }),
+      () => ({ ...status }),
+    ];
+    let lastErr: unknown = null;
+    for (const make of variants) {
+      const all: RemoteOrder[] = [];
+      try {
+        for (let page = 1; page <= 5; page++) {
+          const params = make(page);
+          const data = await this.call("/openApi/order/list", params);
+          if (page === 1) this.lastListSummary = summarizeListResponse(data, params);
+          const batch = extractOrders(data);
+          all.push(...batch);
+          if (batch.length < 50) break;
+        }
+      } catch (e) { lastErr = e; continue; }
+      if (all.length) return all;
     }
-    return all;
+    if (lastErr && !this.lastListSummary) throw lastErr;
+    return [];
   }
 
   async orderInfo(tradeNo: string): Promise<RemoteOrder | null> {
@@ -416,7 +448,7 @@ export interface Shop16688Deps {
 export interface Shop16688Summary {
   scanned: number; delivered: number; purchasing: number; parked: number; skipped: number; errors: string[];
   /** 诊断：列表拉到几单、各状态分布、跳过原因样本（不含密钥/交付内容） */
-  listed: number; statusCounts: Record<string, number>; skipReasons: string[];
+  listed: number; statusCounts: Record<string, number>; skipReasons: string[]; listRaw?: Record<string, unknown> | null;
 }
 
 /** 内部订单号：由 trade_no 确定性生成，同一 16688 订单永远对应同一内部订单 */
@@ -601,6 +633,7 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
     return sum;
   }
   sum.listed = orders.length;
+  sum.listRaw = deps.client.lastListSummary ?? null;
   for (const o of orders) {
     const key = o.statusText || "(空)";
     sum.statusCounts[key] = (sum.statusCounts[key] || 0) + 1;
