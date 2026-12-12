@@ -114,7 +114,7 @@ export async function pollShop16688(platform: Platform): Promise<Shop16688Summar
   const db = platform.db;
   const summary = await processShop16688(config, {
     store: makeStore(platform),
-    client: new Shop16688Client({ appId: config.appId, secret: config.secret }, fetch, config.apiBase || undefined),
+    client: new Shop16688Client({ appId: config.appId, secret: config.secret }, undefined, config.apiBase || undefined),
     fulfill: (orderNo) => fulfillInternal(platform, orderNo),
     async estimateCost(productId, optionId, quantity) {
       const r = await db.first<{ cost: number }>(

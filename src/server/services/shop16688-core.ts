@@ -239,11 +239,13 @@ export class Shop16688Client implements Shop16688ClientLike {
   private base: string;
   constructor(
     cfg: { appId: string; secret: string },
-    fetchFn: typeof fetch = fetch,
+    // Workers 里全局 fetch 存成变量再调用会丢 this 绑定（Illegal invocation），
+    // 默认值用箭头函数直调全局 fetch，传入的也 bind 到 globalThis 兜底。
+    fetchFn: typeof fetch = (input, init) => fetch(input, init),
     base = "https://www.16688.com.cn",
   ) {
     this.cfg = cfg;
-    this.fetchFn = fetchFn;
+    this.fetchFn = fetchFn.bind(globalThis);
     this.base = base;
   }
 

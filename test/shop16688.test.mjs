@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import {
   canonical16688, sign16688, parseShop16688Config, guardCheck, shanghaiDayStart,
-  internalOrderNo, extractOrders, processShop16688, Shop16688ApiError,
+  internalOrderNo, extractOrders, processShop16688, Shop16688ApiError, Shop16688Client,
 } from "../src/server/services/shop16688-core.ts";
 
 /* ---------------- 签名对拍（独立用 node:crypto 计算期望值） ---------------- */
@@ -300,4 +300,14 @@ test("差价护栏：数量按售价合计校验；实际成本超线发告警",
   const warn = calls.notify.find(([k]) => k === "warning");
   assert.ok(warn, "实际成本超线必须告警");
   assert.match(warn[2], /实际采购成本/);
+});
+
+test("fetch 绑定：传入裸全局 fetch（Workers 需 this=globalThis）不抛 Illegal invocation", async () => {
+  // 模拟 Workers 全局 fetch：this 不是 globalThis 就抛 Illegal invocation
+  function workersLikeFetch() {
+    if (this !== globalThis) throw new TypeError("Illegal invocation: function called with incorrect `this` reference");
+    return Promise.resolve(new Response(JSON.stringify({ code: 0, data: [] }), { status: 200 }));
+  }
+  const client = new Shop16688Client({ appId: "a", secret: "s" }, workersLikeFetch, "https://example.invalid");
+  assert.deepEqual(await client.call("/openApi/order/list"), []);
 });
