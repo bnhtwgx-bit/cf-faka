@@ -10,18 +10,18 @@ import {
 /* ---------------- 签名对拍（独立用 node:crypto 计算期望值） ---------------- */
 
 test("签名：canonical 串与 HMAC 与官方规则一致", async () => {
-  const params = { trade_no: "T123", app_id: "app1", timestamp: "1700000000", nonce: "abc", sign: "ignored" };
-  const canonical = canonical16688("/openApi/order/deliver", params);
-  assert.equal(canonical, "POST\norder\ndeliver\napp_id=app1&nonce=abc&timestamp=1700000000&trade_no=T123");
+  const params = { order_no: "T123", app_id: "app1", timestamp: "1700000000", nonce: "abc", sign: "ignored" };
+  const canonical = canonical16688(params);
+  assert.equal(canonical, "app_id=app1&nonce=abc&order_no=T123&timestamp=1700000000");
   const expected = createHmac("sha256", "s3cret").update(canonical).digest("hex");
-  assert.equal(await sign16688("s3cret", "/openApi/order/deliver", params), expected);
+  assert.equal(await sign16688("s3cret", params), expected);
 });
 
-test("签名：controller/action 小写、嵌套对象与布尔序列化", () => {
-  const c = canonical16688("/openApi/stockSecretBatch/add", {
+test("签名：无路径前缀、嵌套对象与布尔序列化", () => {
+  const c = canonical16688({
     goods_no: "G1", content: "x", split_type: 3, remove_repeat: 0, flag: true, meta: { b: 1, a: "中文" },
   });
-  assert.equal(c, 'POST\nstocksecretbatch\nadd\ncontent=x&flag=true&goods_no=G1&meta={"a":"中文","b":1}&remove_repeat=0&split_type=3');
+  assert.equal(c, 'content=x&flag=true&goods_no=G1&meta={"a":"中文","b":1}&remove_repeat=0&split_type=3');
 });
 
 /* ---------------- 配置与护栏 ---------------- */
@@ -72,10 +72,11 @@ test("上海日界与内部订单号确定性", () => {
 });
 
 test("订单列表宽容解析", () => {
-  const orders = extractOrders({ list: [{ trade_no: "T1", goods_no: "G1", quantity: 2, status: "待发货", remark: "CODE42" }] });
+  const orders = extractOrders({ list: [{ order_no: "T1", goods_no: "G1", quantity: 2, status: 1, status_text: "待发货", remark: "CODE42" }], total: 1, page: 1, page_size: 100 });
   assert.equal(orders.length, 1);
   assert.equal(orders[0].buyerInput, "CODE42");
   assert.equal(orders[0].quantity, 2);
+  assert.equal(orders[0].status, 1);
 });
 
 /* ---------------- 状态机（假 store/client/fulfill） ---------------- */
@@ -216,9 +217,9 @@ test("card 模式：加卡结果不确定 → needs_manual 且不再重试", asy
   assert.equal(calls.addCard.length, 1, "不确定结果禁止自动重加");
 });
 
-test("数字状态且未配置 pendingStatus：挂起留痕不采购（不静默漏单）", async () => {
+test("未知状态枚举：挂起留痕不采购（不静默漏单）", async () => {
   const { rows, calls, deps } = fakeDeps({
-    orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "2", createdAt: 1_700_000_000_000, buyerInput: "", raw: {} }],
+    orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, status: 9, statusText: "", createdAt: 1_700_000_000_000, buyerInput: "", raw: {} }],
   });
   const s = await processShop16688(cfg(), deps);
   assert.equal(s.parked, 1);
@@ -226,7 +227,7 @@ test("数字状态且未配置 pendingStatus：挂起留痕不采购（不静默
   assert.match(rows.get("T1").error, /状态无法识别/);
   assert.equal(calls.fulfill, 0);
   assert.equal(s.listed, 1);
-  assert.equal(s.statusCounts["2"], 1);
+  assert.equal(s.statusCounts["9"], 1);
 });
 
 test("已发货近48小时漏单补采；超窗历史单跳过", async () => {
@@ -312,74 +313,32 @@ test("fetch 绑定：传入裸全局 fetch（Workers 需 this=globalThis）不�
   assert.deepEqual(await client.call("/openApi/order/list"), []);
 });
 
-test("order/list 参数变体：首变体空、次变体有单则采用；全空留原始摘要", async () => {
-  let n = 0;
-  const fakeFetch = async () => {
-    n++;
-    const body = n === 1
-      ? { code: 0, data: { total: 0, list: [] } }
-      : { code: 0, data: { total: 1, list: [{ trade_no: "FF1", goods_no: "G1", status: "已发货" }] } };
-    return new Response(JSON.stringify(body), { status: 200 });
-  };
-  const client = new Shop16688Client({ appId: "a", secret: "s" }, fakeFetch, "https://example.invalid");
-  const orders = await client.listOrders("", 1700000000);
-  assert.equal(orders.length, 1);
-  assert.equal(orders[0].tradeNo, "FF1");
-  assert.equal(client.lastListSummary.rawCount, 1);
-  assert.deepEqual(client.lastListSummary.params, { page: 1, page_size: 50 });
-
-  const empty = new Shop16688Client({ appId: "a", secret: "s" },
-    async () => new Response(JSON.stringify({ code: 0, msg: "ok", data: { total: 0, records: [] } }), { status: 200 }),
-    "https://example.invalid");
-  assert.deepEqual(await empty.listOrders("", 1700000000), []);
-  assert.equal(empty.lastListSummary.rawCount, 0);
-  assert.equal(empty.lastListSummary.total, 0);
-});
-
-test("order/list status 变体并集 + 信封 code/msg/dataShape 进诊断", async () => {
+test("order/list 按官方文档：status=1+2 两组、page/page_size、并集去重", async () => {
   const seen = [];
   const fakeFetch = async (url, init) => {
-    const body = JSON.parse(init.body);
-    seen.push(body);
-    // 只有 status=2 与 status="已发货" 有单（同一单），其余 data=null
-    const hit = body.status === 2 || body.status === "已发货";
-    const payload = hit
-      ? { code: 0, msg: "success", data: { total: 1, list: [{ trade_no: "FF9", goods_no: "G1", status: "已发货" }] } }
-      : { code: 200, msg: "ok", time: 1700000000, data: null };
-    return new Response(JSON.stringify(payload), { status: 200 });
+    const body = JSON.parse(init.body); seen.push(body);
+    const item = { order_no: "FF1", title: "Muse", quantity: 1, amount: "1.99", status: body.status, status_text: body.status === 1 ? "待发货" : "已发货", platform: "shop", buyer_contact: "a@b.c", created_at: "2026-12-12 17:00:35", paid_at: "2026-12-12 17:01:07" };
+    return new Response(JSON.stringify({ code: 0, msg: "ok", data: { list: [item], total: 1, page: body.page, page_size: body.page_size } }), { status: 200 });
   };
   const client = new Shop16688Client({ appId: "a", secret: "s" }, fakeFetch, "https://example.invalid");
   const orders = await client.listOrders("", 1700000000, ["G1"]);
-  assert.equal(orders.length, 1, "status 变体并集去重后 1 单");
-  assert.equal(orders[0].tradeNo, "FF9");
-  assert.equal(client.lastListSummary.code, 0);
-  assert.equal(client.lastListSummary.msg, "success");
-  assert.equal(client.lastListSummary.dataShape.fields.total, 1);
-  assert.equal(client.lastListSummary.dataShape.fields.list, "array(1)");
-  const emptyAttempt = client.lastListSummary.attempts.find((a) => a.rawCount === 0);
-  assert.equal(emptyAttempt.code, 200, "空响应也要露出信封 code");
-  assert.equal(emptyAttempt.dataShape.type, "null");
-  assert.ok(seen.some((b) => b.status === "待发货") && seen.some((b) => b.status === 1));
+  assert.equal(orders.length, 1, "同一 order_no 去重");
+  assert.deepEqual(seen.map((b) => [b.status, b.page, b.page_size]), [[1, 1, 100], [2, 1, 100]]);
+  assert.ok(seen.every((b) => b.app_id && b.timestamp && b.nonce && b.sign && !("page_no" in b)));
+  assert.equal(client.lastListSummary.total, 1);
 });
-
-test("order/list 全空时按 goods_no 逐个查", async () => {
-  const fakeFetch = async (url, init) => {
-    const body = JSON.parse(init.body);
-    const hit = body.goods_no === "G2";
-    return new Response(JSON.stringify(hit
-      ? { code: 0, data: [{ trade_no: "FF8", goods_no: "G2", status: "待发货" }] }
-      : { code: 0, msg: "ok", data: null }), { status: 200 });
-  };
-  const client = new Shop16688Client({ appId: "a", secret: "s" }, fakeFetch, "https://example.invalid");
-  const orders = await client.listOrders("", 1700000000, ["G1", "G2"]);
-  assert.equal(orders.length, 1);
-  assert.deepEqual(client.lastListSummary.params.goods_no, "G2");
+test("order/list 全空留摘要不抛错", async () => {
+  const empty = new Shop16688Client({ appId: "a", secret: "s" },
+    async () => new Response(JSON.stringify({ code: 0, msg: "ok", data: { list: [], total: 0, page: 1, page_size: 100 } }), { status: 200 }),
+    "https://example.invalid");
+  assert.deepEqual(await empty.listOrders("", 1700000000), []);
+  assert.equal(empty.lastListSummary.rawCount, 0);
 });
 
 test("probeOrder：info 直查解析 + 摘要不含买家输入原文", async () => {
   const fakeFetch = async (url) => new Response(JSON.stringify(
     url.endsWith("/order/info")
-      ? { code: 0, msg: "ok", data: { trade_no: "FF7", goods_no: "G1", quantity: 1, status: "已发货", remark: "SECRET-CODE", pay_time: 1700000000 } }
+      ? { code: 0, msg: "ok", data: { order_no: "FF7", goods_no: "G1", quantity: 1, status: 2, status_text: "已发货", remark: "SECRET-CODE", paid_at: "2026-12-12 17:01:07" } }
       : { code: 0, msg: "ok", data: null },
   ), { status: 200 });
   const client = new Shop16688Client({ appId: "a", secret: "s" }, fakeFetch, "https://example.invalid");

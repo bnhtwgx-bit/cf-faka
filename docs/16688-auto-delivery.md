@@ -57,12 +57,14 @@
 无真实密钥开发，以下为宽容解析 + 安全默认，dry-run 阶段逐项核对：
 
 1. 响应包络 `{code,msg,data}`，code 0/1/200 为成功；列表在 `data` 或 `data.list` 等。
-2. `order/list` 的 status 取值未知：未配置 `shop16688_pending_status` 时按状态文本分类——
-   待发货/已付款处理；近 48 小时已发货/已完成补采（平台先标记发货也不能漏，幂等防重复）；
-   未付款/取消/退款跳过；数字/未知状态查详情再分类，仍未知则挂起留痕不采购。
-   后台设置页「立即轮询并看诊断」可看最近轮询摘要（列表单数/状态分布/跳过原因/处理行）。
-3. 订单字段名多候选解析（trade_no/goods_no/quantity/remark 等）；买家输入
-   （邀请码/用户名/邮箱）从 remark 等字段取，列表没有则查 `order/info`。
+2. 已按官方文档（2026-12-12 实查 /api/purchase/docs/）对齐：签名为去 sign 后
+   参数 key 升序 `k=v&...` 的 HMAC-SHA256 小写 hex（无路径前缀）；
+   `order/list` 参数 status/platform/keyword/page/page_size(≤100)，status 枚举
+   0待支付1待发货2已发货3已退款4已关闭5已取消，返回 data{list,total,page,page_size}。
+   轮询查 status=1 + status=2（已发货近48h补采）两组并集去重。
+3. 订单项字段 order_no/title/quantity/amount/status/status_text/platform/
+   buyer_contact/created_at/paid_at/delivered_at；列表项无 goods_no 时查
+   `order/info`（order_no）补 goods_no 与买家备注，`order/deliver` 传 order_no。
    需要输入的商品解析不到输入会挂起转人工，不会乱采购。
 4. card 模式「补加卡密分配给待发货订单」假设（见上）。
 
@@ -93,7 +95,7 @@
    （`https://<funnel域名>/<secret>`，不带 `/shared` 尾巴；含密钥，后台掩码显示，
    后台对后台复制，不要经过聊天）。留空 = 直连 16688。
 3. 点「立即轮询并看诊断」：`apiBase` 应显示 relay 域名，listed>0 即通。
-   签名按原始路径 `/openApi/...` 计算，relay 只剥密钥前缀，不影响验签。
+   签名只签参数串（无路径），relay 只剥密钥前缀，不影响验签。
 
 ## order/list 返回空的排查（2026-12-12）
 
@@ -102,9 +104,9 @@ relay 通后诊断 `listed=0, errors=[], listRaw.keys=[code,msg,time,data]`：�
 
 - 诊断 `listRaw` 带信封 `code/msg` 原值、`dataShape`（data 键名+类型/长度）、
   `attempts`（每组参数变体的摘要，params 为原值对象）。
-- `order/list` 变体顺序：基础 4 组 → `status` 常见值（1/2/3/pending/paid/shipped/
-  待发货/已发货）并集去重 → 按映射 `goods_no` 逐个查。首个有单为准。
-- 探针接口 `POST /api/admin/shop16688/probe {trade_no, process}`：`order/info` +
-  `order/list(trade_no)` 直查单号返回结构摘要（不含买家输入原文）；`process=true`
+- 旧版签名串含 POST/controller/action 前缀、分页 page_no、状态文本判断，
+  与官方文档不符，是 listed=0 的根因；已全部按文档修正（见上）。
+- 探针接口 `POST /api/admin/shop16688/probe {trade_no, process}`：`order/info(order_no)` +
+  `order/list(keyword=单号)` 直查返回结构摘要（不含买家输入原文）；`process=true`
   且查到单时喂状态机补采（幂等+护栏照常）。list 仍空时先探针看 code/msg 与
   info 是否查得到，再定参数。
