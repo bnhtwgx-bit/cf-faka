@@ -94,3 +94,17 @@
    后台对后台复制，不要经过聊天）。留空 = 直连 16688。
 3. 点「立即轮询并看诊断」：`apiBase` 应显示 relay 域名，listed>0 即通。
    签名按原始路径 `/openApi/...` 计算，relay 只剥密钥前缀，不影响验签。
+
+## order/list 返回空的排查（2026-12-12）
+
+relay 通后诊断 `listed=0, errors=[], listRaw.keys=[code,msg,time,data]`：信封到了但
+`data` 为空（旧版把整个信封当 data，code/msg 被掩盖）。已改：
+
+- 诊断 `listRaw` 带信封 `code/msg` 原值、`dataShape`（data 键名+类型/长度）、
+  `attempts`（每组参数变体的摘要，params 为原值对象）。
+- `order/list` 变体顺序：基础 4 组 → `status` 常见值（1/2/3/pending/paid/shipped/
+  待发货/已发货）并集去重 → 按映射 `goods_no` 逐个查。首个有单为准。
+- 探针接口 `POST /api/admin/shop16688/probe {trade_no, process}`：`order/info` +
+  `order/list(trade_no)` 直查单号返回结构摘要（不含买家输入原文）；`process=true`
+  且查到单时喂状态机补采（幂等+护栏照常）。list 仍空时先探针看 code/msg 与
+  info 是否查得到，再定参数。

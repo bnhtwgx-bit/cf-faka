@@ -228,19 +228,42 @@ function findOrderArray(data: any, depth = 0): any[] {
 export function extractOrders(data: unknown): RemoteOrder[] {
   return findOrderArray(data).map(parseRemoteOrder).filter((x): x is RemoteOrder => !!x);
 }
-/** 诊断用原始响应摘要：只含结构/计数，不含买家信息与交付内容 */
-export function summarizeListResponse(data: unknown, params: Record<string, unknown>): Record<string, unknown> {
+/** data 结构摘要：键名+类型/长度（字符串只报长度、数字报原值如 total），不含买家信息 */
+export function dataShape(data: unknown): Record<string, unknown> {
+  if (data === null || data === undefined) return { type: String(data) };
+  if (Array.isArray(data)) return { type: "array", length: data.length, firstKeys: data[0] && typeof data[0] === "object" ? Object.keys(data[0]).slice(0, 30) : [] };
+  if (typeof data !== "object") return { type: typeof data, ...(typeof data === "number" || typeof data === "boolean" ? { value: data } : { length: String(data).length }) };
+  const fields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data as Record<string, unknown>).slice(0, 20)) {
+    fields[k] = Array.isArray(v) ? `array(${v.length})`
+      : v === null ? "null"
+      : typeof v === "object" ? `object{${Object.keys(v as object).slice(0, 10).join(",")}}`
+      : typeof v === "string" ? `string(${v.length})`
+      : v; // number/boolean 原值（total/page 等计数类）
+  }
+  return { type: "object", fields };
+}
+
+/** 诊断用原始响应摘要：信封 code/msg 原值 + data 结构，只含结构/计数，不含买家信息与交付内容 */
+export function summarizeListResponse(
+  data: unknown, params: Record<string, unknown>,
+  envelope?: { code?: unknown; msg?: unknown } | null,
+): Record<string, unknown> {
   const d: any = data as any;
   const arr = findOrderArray(d);
   const keys = d && typeof d === "object" && !Array.isArray(d) ? Object.keys(d).slice(0, 20) : [];
   const firstKeys = arr[0] && typeof arr[0] === "object" ? Object.keys(arr[0]).slice(0, 30) : [];
   const total = d?.total ?? d?.count ?? d?.total_count ?? d?.pagination?.total ?? d?.data?.total ?? null;
-  return { params: Object.keys(params), dataType: Array.isArray(d) ? "array" : typeof d, keys, total, rawCount: arr.length, firstKeys };
+  return {
+    params, code: envelope?.code ?? null, msg: envelope?.msg ?? null,
+    dataType: Array.isArray(d) ? "array" : d === null ? "null" : typeof d,
+    dataShape: dataShape(data), keys, total, rawCount: arr.length, firstKeys,
+  };
 }
 
 export interface Shop16688ClientLike {
   lastListSummary?: Record<string, unknown> | null;
-  listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]>;
+  listOrders(pendingStatus: string, sinceSec: number, goodsNos?: string[]): Promise<RemoteOrder[]>;
   orderInfo(tradeNo: string): Promise<RemoteOrder | null>;
   deliver(tradeNo: string): Promise<void>;
   addCard(goodsNo: string, content: string): Promise<void>;
@@ -264,6 +287,11 @@ export class Shop16688Client implements Shop16688ClientLike {
   }
 
   async call(path: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    return (await this.callEnvelope(path, params)).data;
+  }
+
+  /** 同 call，但保留信封 code/msg 原值供诊断（data 为空时旧版把整个信封当 data，掩盖了 code/msg） */
+  async callEnvelope(path: string, params: Record<string, unknown> = {}): Promise<{ code: unknown; msg: unknown; data: unknown }> {
     const nonceBytes = crypto.getRandomValues(new Uint8Array(16));
     const body: Record<string, unknown> = {
       ...params,
@@ -292,37 +320,89 @@ export class Shop16688Client implements Shop16688ClientLike {
     const code = json.code;
     const ok = json.success === true || code === undefined || [0, 1, 200, "0", "1", "200"].includes(code);
     if (!ok) throw new Shop16688ApiError(`16688 接口报错（${path}，code=${code}）：${json.msg || json.message || "未知错误"}`, false);
-    return json.data ?? json.result ?? json;
+    return { code: code ?? null, msg: json.msg ?? json.message ?? null, data: json.data ?? json.result ?? null };
   }
 
-  async listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]> {
-    // 实测 listed=0 无报错：疑 start_time 格式（epoch 秒 vs 日期串）或分页参数名不对被服务端
-    // 当过滤条件吞掉。依次试参数变体，首个有单的为准；全空则留原始响应摘要进诊断。
+  async listOrders(pendingStatus: string, sinceSec: number, goodsNos: string[] = []): Promise<RemoteOrder[]> {
+    // 实测 listed=0 无报错且 data 为空：疑 status 必传、或参数名/时间格式不对被服务端吞掉。
+    // 依次试：基础变体 → status 常见值并集 → 按映射 goods_no 逐个查；每组首个有单为准
+    // （status 组取并集防某个值只回未付款单挡住待发货）。全空则各组摘要进诊断 attempts。
     const fmt = (sec: number) => new Date((sec + 8 * 3600) * 1000).toISOString().slice(0, 19).replace("T", " ");
     const status = pendingStatus ? { status: /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus } : {};
-    const variants: Array<(page: number) => Record<string, unknown>> = [
+    const attempts: Record<string, unknown>[] = [];
+    let lastErr: unknown = null;
+
+    const tryVariant = async (make: (page: number) => Record<string, unknown>): Promise<RemoteOrder[]> => {
+      const all: RemoteOrder[] = [];
+      for (let page = 1; page <= 5; page++) {
+        const params = make(page);
+        const env = await this.callEnvelope("/openApi/order/list", params);
+        if (page === 1) attempts.push(summarizeListResponse(env.data, params, env));
+        const batch = extractOrders(env.data);
+        all.push(...batch);
+        if (batch.length < 50) break;
+      }
+      return all;
+    };
+    const finish = (orders: RemoteOrder[]) => {
+      const hit = attempts.find((a) => (a.rawCount as number) > 0) ?? attempts[attempts.length - 1] ?? null;
+      this.lastListSummary = hit ? { ...hit, attempts } : null;
+      return orders;
+    };
+
+    const base: Array<(page: number) => Record<string, unknown>> = [
       (page) => ({ page_no: page, page_size: 50, ...status }),
       (page) => ({ page, page_size: 50, ...status }),
       (page) => ({ page_no: page, page_size: 50, start_time: fmt(sinceSec), end_time: fmt(Math.floor(Date.now() / 1000)), ...status }),
       () => ({ ...status }),
     ];
-    let lastErr: unknown = null;
-    for (const make of variants) {
-      const all: RemoteOrder[] = [];
-      try {
-        for (let page = 1; page <= 5; page++) {
-          const params = make(page);
-          const data = await this.call("/openApi/order/list", params);
-          if (page === 1) this.lastListSummary = summarizeListResponse(data, params);
-          const batch = extractOrders(data);
-          all.push(...batch);
-          if (batch.length < 50) break;
-        }
-      } catch (e) { lastErr = e; continue; }
-      if (all.length) return all;
+    for (const make of base) {
+      try { const orders = await tryVariant(make); if (orders.length) return finish(orders); }
+      catch (e) { lastErr = e; }
     }
-    if (lastErr && !this.lastListSummary) throw lastErr;
-    return [];
+    if (!pendingStatus) {
+      const byTrade = new Map<string, RemoteOrder>();
+      for (const v of [1, 2, 3, "pending", "paid", "shipped", "待发货", "已发货"]) {
+        try {
+          for (const o of await tryVariant((page) => ({ page_no: page, page_size: 50, status: v })))
+            if (!byTrade.has(o.tradeNo)) byTrade.set(o.tradeNo, o);
+        } catch (e) { lastErr = e; }
+      }
+      if (byTrade.size) return finish([...byTrade.values()]);
+      for (const goodsNo of goodsNos.slice(0, 12)) {
+        try {
+          const orders = await tryVariant((page) => ({ page_no: page, page_size: 50, goods_no: goodsNo }));
+          if (orders.length) return finish(orders);
+        } catch (e) { lastErr = e; }
+      }
+    }
+    if (lastErr && !attempts.length) throw lastErr;
+    return finish([]);
+  }
+
+  /** 探针：order/info + order/list(trade_no) 直查单号，返回结构摘要与解析结果（不含买家输入原文） */
+  async probeOrder(tradeNo: string): Promise<{
+    info: Record<string, unknown>; list: Record<string, unknown>; order: RemoteOrder | null;
+  }> {
+    const brief = (o: RemoteOrder | null) => o ? {
+      tradeNo: o.tradeNo, goodsNo: o.goodsNo, quantity: o.quantity,
+      statusText: o.statusText, createdAt: o.createdAt, hasBuyerInput: !!o.buyerInput,
+    } : null;
+    let infoSummary: Record<string, unknown>; let order: RemoteOrder | null = null;
+    try {
+      const env = await this.callEnvelope("/openApi/order/info", { trade_no: tradeNo });
+      const d: any = env.data as any;
+      order = parseRemoteOrder(d?.order && typeof d.order === "object" ? d.order : d);
+      infoSummary = { ...summarizeListResponse(env.data, { trade_no: tradeNo }, env), parsed: brief(order) };
+    } catch (e: any) { infoSummary = { error: String(e?.message || e) }; }
+    let listSummary: Record<string, unknown>;
+    try {
+      const env = await this.callEnvelope("/openApi/order/list", { page_no: 1, page_size: 50, trade_no: tradeNo });
+      const orders = extractOrders(env.data);
+      if (!order) order = orders.find((o) => o.tradeNo === tradeNo) ?? orders[0] ?? null;
+      listSummary = { ...summarizeListResponse(env.data, { trade_no: tradeNo }, env), parsed: orders.map(brief) };
+    } catch (e: any) { listSummary = { error: String(e?.message || e) }; }
+    return { info: infoSummary, list: listSummary, order };
   }
 
   async orderInfo(tradeNo: string): Promise<RemoteOrder | null> {
@@ -627,7 +707,7 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
   // 2) 拉取待发货列表处理新订单
   let orders: RemoteOrder[] = [];
   try {
-    orders = await deps.client.listOrders(cfg.pendingStatus, Math.floor((now() - 7 * 24 * 3600_000) / 1000));
+    orders = await deps.client.listOrders(cfg.pendingStatus, Math.floor((now() - 7 * 24 * 3600_000) / 1000), Object.keys(cfg.mapping));
   } catch (e: any) {
     sum.errors.push(`拉取订单列表失败：${e?.message || e}`);
     return sum;

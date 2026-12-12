@@ -16,7 +16,7 @@ import { describeProduct, loadOptions, stockIndex } from "../services/catalog";
 import { stripDangerousHtml } from "../services/sanitize";
 import { importItems, markupPrice, syncSource, testSource, type SourceRow } from "../services/upstream";
 import { adapterFor, cleanConfig, getPlugin, pluginList } from "../upstream";
-import { pollShop16688, shop16688Diagnostic } from "../services/shop16688";
+import { pollShop16688, probeShop16688, shop16688Diagnostic } from "../services/shop16688";
 
 export const admin = new Hono<AppEnv>();
 
@@ -453,6 +453,15 @@ admin.get("/shop16688/diagnostic", async (c) => c.json(await shop16688Diagnostic
 admin.post("/shop16688/poll-now", async (c) => {
   const summary = await pollShop16688(c.get("platform"));
   return c.json({ ok: true, summary, diagnostic: await shop16688Diagnostic(c.get("platform")) });
+});
+
+// 探针：order/info + order/list(trade_no) 直查单号；process=true 且查到单则补采（幂等+护栏照常）
+admin.post("/shop16688/probe", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const tradeNo = String(body?.trade_no || "").trim();
+  if (!tradeNo) return c.json({ ok: false, error: "缺少 trade_no" }, 400);
+  const probe = await probeShop16688(c.get("platform"), tradeNo, body?.process === true);
+  return c.json({ ...probe, diagnostic: await shop16688Diagnostic(c.get("platform")) });
 });
 
 admin.post("/mail/test", async (c) => {

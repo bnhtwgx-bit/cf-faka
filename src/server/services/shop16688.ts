@@ -5,7 +5,7 @@ import { getSettings, saveSettings } from "./settings";
 import { now } from "./util";
 import {
   parseShop16688Config, processShop16688, Shop16688Client,
-  type FulfillOutcome, type Shop16688Row, type Shop16688Store, type Shop16688Summary,
+  type FulfillOutcome, type Shop16688Deps, type Shop16688Row, type Shop16688Store, type Shop16688Summary,
 } from "./shop16688-core";
 
 /**
@@ -102,19 +102,15 @@ async function recordLastPoll(platform: Platform, data: Record<string, unknown>)
   await saveSettings(platform.db, { shop16688_last_poll: JSON.stringify({ at: Date.now(), ...data }) }).catch(() => {});
 }
 
-export async function pollShop16688(platform: Platform): Promise<Shop16688Summary | null> {
-  const s = await getSettings(platform.db);
-  const { config, errors } = parseShop16688Config(s as unknown as Record<string, string>);
-  if (!config.enabled) { await recordLastPoll(platform, { enabled: false }); return null; }
-  if (errors.length) {
-    console.error("16688 自动发货配置错误，已拒绝运行：", errors.join("；"));
-    await recordLastPoll(platform, { enabled: true, configErrors: errors });
-    return null;
-  }
+function makeClient(config: ReturnType<typeof parseShop16688Config>["config"]) {
+  return new Shop16688Client({ appId: config.appId, secret: config.secret }, undefined, config.apiBase || undefined);
+}
+
+function makeDeps(platform: Platform, config: ReturnType<typeof parseShop16688Config>["config"], client: Shop16688Client): Shop16688Deps {
   const db = platform.db;
-  const summary = await processShop16688(config, {
+  return {
     store: makeStore(platform),
-    client: new Shop16688Client({ appId: config.appId, secret: config.secret }, undefined, config.apiBase || undefined),
+    client,
     fulfill: (orderNo) => fulfillInternal(platform, orderNo),
     async estimateCost(productId, optionId, quantity) {
       const r = await db.first<{ cost: number }>(
@@ -144,10 +140,55 @@ export async function pollShop16688(platform: Platform): Promise<Shop16688Summar
       });
     },
     log: (msg) => console.log(msg),
-  });
+  };
+}
+
+export async function pollShop16688(platform: Platform): Promise<Shop16688Summary | null> {
+  const s = await getSettings(platform.db);
+  const { config, errors } = parseShop16688Config(s as unknown as Record<string, string>);
+  if (!config.enabled) { await recordLastPoll(platform, { enabled: false }); return null; }
+  if (errors.length) {
+    console.error("16688 自动发货配置错误，已拒绝运行：", errors.join("；"));
+    await recordLastPoll(platform, { enabled: true, configErrors: errors });
+    return null;
+  }
+  const summary = await processShop16688(config, makeDeps(platform, config, makeClient(config)));
   if (summary.errors.length) console.error("16688 轮询错误：", summary.errors.join("；"));
   await recordLastPoll(platform, { enabled: true, dryRun: config.dryRun, ...summary });
   return summary;
+}
+
+/**
+ * 探针：order/info + order/list(trade_no) 直查单号（list 返回空时定位参数/权限问题）。
+ * processIt=true 且查到单时，把该单喂给状态机补采（幂等表防重复采购，护栏照常）。
+ * 返回摘要不含买家输入原文与交付内容。
+ */
+export async function probeShop16688(platform: Platform, tradeNo: string, processIt: boolean) {
+  const s = await getSettings(platform.db);
+  const { config, errors } = parseShop16688Config(s as unknown as Record<string, string>);
+  if (!config.appId || !config.secret) return { ok: false, error: "未填写 app_id / secret", configErrors: errors };
+  const client = makeClient(config);
+  const probe = await client.probeOrder(tradeNo);
+  let summary: Shop16688Summary | null = null;
+  if (processIt && probe.order && config.enabled && !errors.length) {
+    const deps = makeDeps(platform, config, client);
+    // 只把列表换成探针查到的这一单，其余（info/deliver/addCard）仍走真实 client
+    deps.client = {
+      lastListSummary: { probe: tradeNo },
+      listOrders: async () => [probe.order!],
+      orderInfo: (t) => client.orderInfo(t),
+      deliver: (t) => client.deliver(t),
+      addCard: (g, content) => client.addCard(g, content),
+    };
+    summary = await processShop16688(config, deps);
+    await recordLastPoll(platform, { enabled: true, dryRun: config.dryRun, probe: tradeNo, ...summary });
+  }
+  const { order, ...rest } = probe;
+  return {
+    ok: true, ...rest,
+    parsed: order ? { tradeNo: order.tradeNo, goodsNo: order.goodsNo, quantity: order.quantity, statusText: order.statusText, createdAt: order.createdAt, hasBuyerInput: !!order.buyerInput } : null,
+    processed: !!summary, summary,
+  };
 }
 
 /** 后台诊断：配置状态（无密钥）+ 最近轮询摘要 + 最近处理行（不含交付内容/买家输入） */
