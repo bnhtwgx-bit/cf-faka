@@ -14,9 +14,10 @@
  *
  * 假设（无真实密钥、未实测，启用前必须只读核对，见 docs/16688-auto-delivery.md）：
  * 1. 响应包络为 { code, msg/message, data }，code 为 0/1/200 视为成功（做了宽容解析）；
- * 2. order/list 的 status 参数取值未知：配置 shop16688_pending_status 填了才传 status
- *    并信任返回列表；没填则不传 status，只处理状态文本含「待发货/已付款」的订单，
- *    数字状态一律跳过（宁可不发，不可误发）；
+ * 2. order/list 的 status 参数取值未知：配置 shop16688_pending_status 填了才传 status；
+ *    没填则不传 status，按状态文本分类：待发货/已付款、以及近 48 小时内已发货/已完成
+ *    （漏单补采，幂等表防重复）都处理；未付款/取消/退款跳过；数字/未知状态查详情
+ *    再分类，仍未知则挂起留痕（不再静默跳过）；
  * 3. 订单字段名做了多候选宽容解析（trade_no/goods_no/quantity/remark 等）；
  * 4. 人工发货商品的 order/deliver 只标记发货、不传内容：manual 模式下买家拿不到
  *    交付内容（仍需按商品描述联系客服），内容只存本站后台并通知管理员；
@@ -173,6 +174,8 @@ export interface RemoteOrder {
   goodsNo: string;
   quantity: number;
   statusText: string;
+  /** 订单创建/付款时间（毫秒），0 = 未解析到 */
+  createdAt: number;
   buyerInput: string;
   raw: Record<string, any>;
 }
@@ -181,6 +184,14 @@ const pick = (o: Record<string, any>, keys: string[]) => {
   for (const k of keys) if (o?.[k] !== undefined && o?.[k] !== null && o?.[k] !== "") return o[k];
   return undefined;
 };
+
+function parseTimeMs(v: unknown): number {
+  if (v === undefined || v === null || v === "") return 0;
+  const n = Number(v);
+  if (Number.isFinite(n) && n > 0) return n < 1e12 ? n * 1000 : n;
+  const t = Date.parse(String(v).replace(" ", "T"));
+  return Number.isFinite(t) ? t : 0;
+}
 
 export function parseRemoteOrder(o: Record<string, any>): RemoteOrder | null {
   if (!o || typeof o !== "object") return null;
@@ -192,6 +203,7 @@ export function parseRemoteOrder(o: Record<string, any>): RemoteOrder | null {
     goodsNo: String(pick(o, ["goods_no", "goodsNo"]) ?? pick(goods, ["goods_no", "goodsNo", "no"]) ?? "").trim(),
     quantity: Math.max(1, toInt(pick(o, ["quantity", "num", "count", "buy_num", "goods_num"]), 1)),
     statusText: String(pick(o, ["status_text", "status_name", "statusName", "status"]) ?? ""),
+    createdAt: parseTimeMs(pick(o, ["pay_time", "paid_at", "payment_time", "create_time", "created_at", "add_time", "order_time"])),
     buyerInput: String(
       pick(o, ["buyer_input", "buyer_remark", "remark", "message", "buyer_message", "input", "form_data", "custom_input"]) ?? "",
     ).trim(),
@@ -264,9 +276,15 @@ export class Shop16688Client implements Shop16688ClientLike {
   }
 
   async listOrders(pendingStatus: string, sinceSec: number): Promise<RemoteOrder[]> {
-    const params: Record<string, unknown> = { page_no: 1, page_size: 50, start_time: sinceSec };
-    if (pendingStatus) params.status = /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus;
-    return extractOrders(await this.call("/openApi/order/list", params));
+    const all: RemoteOrder[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const params: Record<string, unknown> = { page_no: page, page_size: 50, start_time: sinceSec };
+      if (pendingStatus) params.status = /^\d+$/.test(pendingStatus) ? Number(pendingStatus) : pendingStatus;
+      const batch = extractOrders(await this.call("/openApi/order/list", params));
+      all.push(...batch);
+      if (batch.length < 50) break;
+    }
+    return all;
   }
 
   async orderInfo(tradeNo: string): Promise<RemoteOrder | null> {
@@ -391,6 +409,8 @@ export interface Shop16688Deps {
 
 export interface Shop16688Summary {
   scanned: number; delivered: number; purchasing: number; parked: number; skipped: number; errors: string[];
+  /** 诊断：列表拉到几单、各状态分布、跳过原因样本（不含密钥/交付内容） */
+  listed: number; statusCounts: Record<string, number>; skipReasons: string[];
 }
 
 /** 内部订单号：由 trade_no 确定性生成，同一 16688 订单永远对应同一内部订单 */
@@ -401,12 +421,19 @@ export function internalOrderNo(tradeNo: string): string {
   return `S16688${clean}${h.toString(16).padStart(8, "0")}`.slice(0, 32);
 }
 
-const isPendingText = (t: string) => /待发货|已付款|paid/i.test(t);
+export type OrderClass = "pending" | "shipped" | "dead" | "unknown";
+export function classifyOrderStatus(t: string): OrderClass {
+  const x = String(t || "").trim();
+  if (/待发货|已付款|待处理|处理中|paid|pending|unshipped/i.test(x)) return "pending";
+  if (/已发货|待收货|已完成|交易成功|已签收|shipped|delivered|completed/i.test(x)) return "shipped";
+  if (/未付款|待付款|已取消|取消|退款|关闭|过期|unpaid|cancel|refund|closed/i.test(x)) return "dead";
+  return "unknown";
+}
 
 export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps): Promise<Shop16688Summary> {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (() => {});
-  const sum: Shop16688Summary = { scanned: 0, delivered: 0, purchasing: 0, parked: 0, skipped: 0, errors: [] };
+  const sum: Shop16688Summary = { scanned: 0, delivered: 0, purchasing: 0, parked: 0, skipped: 0, errors: [], listed: 0, statusCounts: {}, skipReasons: [] };
   if (!cfg.enabled) return sum;
 
   const handle = async (remote: RemoteOrder) => {
@@ -555,7 +582,7 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
     seenTrades.add(row.trade_no);
     await handle({
       tradeNo: row.trade_no, goodsNo: row.goods_no, quantity: row.quantity,
-      statusText: "", buyerInput: row.buyer_input, raw: {},
+      statusText: "", createdAt: row.created_at, buyerInput: row.buyer_input, raw: {},
     }).catch((e) => sum.errors.push(`${row.trade_no}: ${e?.message || e}`));
   }
 
@@ -567,10 +594,45 @@ export async function processShop16688(cfg: Shop16688Config, deps: Shop16688Deps
     sum.errors.push(`拉取订单列表失败：${e?.message || e}`);
     return sum;
   }
+  sum.listed = orders.length;
   for (const o of orders) {
+    const key = o.statusText || "(空)";
+    sum.statusCounts[key] = (sum.statusCounts[key] || 0) + 1;
     if (seenTrades.has(o.tradeNo)) continue;
-    if (!cfg.pendingStatus && !isPendingText(o.statusText)) { sum.skipped++; continue; }
-    await handle(o).catch((e) => sum.errors.push(`${o.tradeNo}: ${e?.message || e}`));
+    let order = o;
+    let cls = cfg.pendingStatus ? "pending" as OrderClass : classifyOrderStatus(o.statusText);
+    if (cls === "unknown") {
+      // 数字/未知状态：查详情拿状态文本与买家输入再分类
+      const info = await deps.client.orderInfo(o.tradeNo).catch(() => null);
+      if (info) { order = { ...o, ...info, goodsNo: info.goodsNo || o.goodsNo, buyerInput: info.buyerInput || o.buyerInput, createdAt: info.createdAt || o.createdAt }; cls = classifyOrderStatus(info.statusText); }
+    }
+    if (cls === "dead") { sum.skipped++; if (sum.skipReasons.length < 10) sum.skipReasons.push(`${o.tradeNo} 状态「${o.statusText}」未付款/取消/退款`); continue; }
+    if (cls === "shipped") {
+      // 已发货补采只限近 48 小时且已映射，避免历史订单被重复采购；已有行走幂等
+      const existing = await deps.store.getRow(o.tradeNo);
+      if (!existing && (!cfg.mapping[o.goodsNo] || !o.createdAt || now() - o.createdAt > 48 * 3600_000)) {
+        sum.skipped++;
+        if (sum.skipReasons.length < 10) sum.skipReasons.push(`${o.tradeNo} 已发货但${!cfg.mapping[o.goodsNo] ? "未映射" : "超出48小时补采窗/无时间"}，跳过`);
+        continue;
+      }
+    }
+    if (cls === "unknown" && !cfg.mapping[o.goodsNo]) { sum.skipped++; if (sum.skipReasons.length < 10) sum.skipReasons.push(`${o.tradeNo} 状态未知「${o.statusText}」且未映射`); continue; }
+    if (cls === "unknown") {
+      // 状态不明绝不采购（可能未付款），但落库挂起留痕，后台诊断可见
+      const reason = `订单状态无法识别「${o.statusText || "(空)"}」，已挂起不采购，请核对 16688 状态取值后填 pending_status`;
+      const existing = await deps.store.getRow(o.tradeNo);
+      if (!existing) await deps.store.insertRow({
+        trade_no: o.tradeNo, goods_no: o.goodsNo, product_id: cfg.mapping[o.goodsNo]?.productId ?? 0,
+        option_id: cfg.mapping[o.goodsNo]?.optionId ?? 0, quantity: o.quantity, buyer_input: order.buyerInput,
+        internal_order_no: internalOrderNo(o.tradeNo), status: "parked", est_cost: 0, actual_cost: 0,
+        delivery_content: "", card_added: 0, error: reason, created_at: now(), updated_at: now(),
+      });
+      else if (existing.status === "seen" || existing.status === "parked")
+        await deps.store.updateRow(o.tradeNo, { status: "parked", error: reason, updated_at: now() });
+      sum.parked++;
+      continue;
+    }
+    await handle(order).catch((e) => sum.errors.push(`${o.tradeNo}: ${e?.message || e}`));
   }
   return sum;
 }

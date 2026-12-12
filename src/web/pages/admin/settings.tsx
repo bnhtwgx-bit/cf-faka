@@ -16,10 +16,13 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [testTo, setTestTo] = useState("");
   const [pwd, setPwd] = useState({ username: "", old_password: "", new_password: "" });
+  const [diag, setDiag] = useState<any>(null);
+  const [polling, setPolling] = useState(false);
 
   useEffect(() => {
     api<Record<string, string>>("/api/admin/settings").then(setS);
     api<{ username: string }>("/api/admin/me").then((m) => setPwd((p) => ({ ...p, username: m.username })));
+    api<any>("/api/admin/shop16688/diagnostic").then(setDiag).catch(() => {});
   }, []);
   if (!s) return null;
   const set = (k: string) => (e: { target: { value: string } }) => setS({ ...s, [k]: e.target.value });
@@ -109,6 +112,14 @@ export default function SettingsPage() {
           <Field label="最小毛利率（%）" hint="预估进价须 ≤ 售价×(1−该值%) 才采购，默认 10"><Input type="number" value={s.shop16688_min_margin_percent} onChange={set("shop16688_min_margin_percent")} /></Field>
           <Field label="待发货 status 取值" hint="留空则按状态文本过滤；填数字则传给 order/list"><Input value={s.shop16688_pending_status} onChange={set("shop16688_pending_status")} /></Field>
           <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.shop16688_mapping} onChange={set("shop16688_mapping")} placeholder='{"G59485522":{"product_id":1,"delivery":"manual","sale_price_cents":16900}}' /></Field>
+          <div className="sm:col-span-2 space-y-2">
+            <Button type="button" variant="outline" disabled={polling} onClick={async () => {
+              setPolling(true);
+              try { const r = await api<any>("/api/admin/shop16688/poll-now", { json: {} }); setDiag(r.diagnostic); toast.success("已立即轮询一轮"); }
+              catch (e: any) { toast.error(e.message); } finally { setPolling(false); }
+            }}>{polling ? <Loader2 className="animate-spin" /> : null}立即轮询并看诊断</Button>
+            {diag && <pre className="bg-muted overflow-auto rounded p-3 text-xs whitespace-pre-wrap">{JSON.stringify(diag, null, 2)}</pre>}
+          </div>
         </CardContent>
       </Card>
       <Card>

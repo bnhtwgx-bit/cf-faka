@@ -216,10 +216,32 @@ test("card 模式：加卡结果不确定 → needs_manual 且不再重试", asy
   assert.equal(calls.addCard.length, 1, "不确定结果禁止自动重加");
 });
 
-test("数字状态且未配置 pendingStatus：跳过不处理", async () => {
+test("数字状态且未配置 pendingStatus：挂起留痕不采购（不静默漏单）", async () => {
   const { rows, calls, deps } = fakeDeps({
-    orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "2", buyerInput: "", raw: {} }],
+    orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "2", createdAt: 1_700_000_000_000, buyerInput: "", raw: {} }],
   });
+  const s = await processShop16688(cfg(), deps);
+  assert.equal(s.parked, 1);
+  assert.equal(rows.get("T1").status, "parked");
+  assert.match(rows.get("T1").error, /状态无法识别/);
+  assert.equal(calls.fulfill, 0);
+  assert.equal(s.listed, 1);
+  assert.equal(s.statusCounts["2"], 1);
+});
+
+test("已发货近48小时漏单补采；超窗历史单跳过", async () => {
+  const recent = fakeDeps({ orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "已发货", createdAt: 1_700_000_000_000 - 3600_000, buyerInput: "", raw: {} }] });
+  const s1 = await processShop16688(cfg(), recent.deps);
+  assert.equal(s1.delivered, 1, "平台先标记已发货也不能漏采购");
+  const old = fakeDeps({ orders: [{ tradeNo: "T2", goodsNo: "G1", quantity: 1, statusText: "已完成", createdAt: 1_700_000_000_000 - 72 * 3600_000, buyerInput: "", raw: {} }] });
+  const s2 = await processShop16688(cfg(), old.deps);
+  assert.equal(s2.skipped, 1);
+  assert.equal(old.calls.fulfill, 0);
+  assert.match(s2.skipReasons[0], /48小时/);
+});
+
+test("未付款/取消单跳过并记诊断", async () => {
+  const { rows, calls, deps } = fakeDeps({ orders: [{ tradeNo: "T1", goodsNo: "G1", quantity: 1, statusText: "待付款", createdAt: 1_700_000_000_000, buyerInput: "", raw: {} }] });
   const s = await processShop16688(cfg(), deps);
   assert.equal(s.skipped, 1);
   assert.equal(rows.size, 0);

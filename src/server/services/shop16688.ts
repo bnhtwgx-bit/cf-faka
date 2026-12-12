@@ -1,7 +1,7 @@
 import type { Platform } from "../platform";
 import { fulfillParts } from "./fulfill";
 import { notify } from "./notify";
-import { getSettings } from "./settings";
+import { getSettings, saveSettings } from "./settings";
 import { now } from "./util";
 import {
   parseShop16688Config, processShop16688, Shop16688Client,
@@ -98,12 +98,17 @@ async function fulfillInternal(platform: Platform, internalOrderNo: string): Pro
 }
 
 /** 定时任务入口（Worker cron / Node setInterval 调用）；未开启时直接返回 */
+async function recordLastPoll(platform: Platform, data: Record<string, unknown>) {
+  await saveSettings(platform.db, { shop16688_last_poll: JSON.stringify({ at: Date.now(), ...data }) }).catch(() => {});
+}
+
 export async function pollShop16688(platform: Platform): Promise<Shop16688Summary | null> {
   const s = await getSettings(platform.db);
   const { config, errors } = parseShop16688Config(s as unknown as Record<string, string>);
-  if (!config.enabled) return null;
+  if (!config.enabled) { await recordLastPoll(platform, { enabled: false }); return null; }
   if (errors.length) {
     console.error("16688 自动发货配置错误，已拒绝运行：", errors.join("；"));
+    await recordLastPoll(platform, { enabled: true, configErrors: errors });
     return null;
   }
   const db = platform.db;
@@ -141,5 +146,23 @@ export async function pollShop16688(platform: Platform): Promise<Shop16688Summar
     log: (msg) => console.log(msg),
   });
   if (summary.errors.length) console.error("16688 轮询错误：", summary.errors.join("；"));
+  await recordLastPoll(platform, { enabled: true, dryRun: config.dryRun, ...summary });
   return summary;
+}
+
+/** 后台诊断：配置状态（无密钥）+ 最近轮询摘要 + 最近处理行（不含交付内容/买家输入） */
+export async function shop16688Diagnostic(platform: Platform) {
+  const s = await getSettings(platform.db);
+  const { config, errors } = parseShop16688Config(s as unknown as Record<string, string>);
+  let lastPoll: unknown = null;
+  try { lastPoll = JSON.parse((s as any).shop16688_last_poll || "null"); } catch { /* ignore */ }
+  const rows = await platform.db.all(
+    `SELECT trade_no, goods_no, product_id, quantity, internal_order_no, status, est_cost, actual_cost, error, created_at, updated_at
+     FROM shop16688_orders ORDER BY updated_at DESC LIMIT 20`,
+  ).catch(() => []);
+  return {
+    enabled: config.enabled, dryRun: config.dryRun, appIdSet: !!config.appId, secretSet: !!config.secret,
+    mappingCount: Object.keys(config.mapping).length, pendingStatus: config.pendingStatus,
+    configErrors: errors, lastPoll, rows,
+  };
 }

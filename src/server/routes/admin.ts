@@ -16,6 +16,7 @@ import { describeProduct, loadOptions, stockIndex } from "../services/catalog";
 import { stripDangerousHtml } from "../services/sanitize";
 import { importItems, markupPrice, syncSource, testSource, type SourceRow } from "../services/upstream";
 import { adapterFor, cleanConfig, getPlugin, pluginList } from "../upstream";
+import { pollShop16688, shop16688Diagnostic } from "../services/shop16688";
 
 export const admin = new Hono<AppEnv>();
 
@@ -443,6 +444,13 @@ admin.post("/settings", async (c) => {
   if (body.shop16688_secret === "********") delete body.shop16688_secret;
   await saveSettings(c.get("platform").db, body);
   return c.json({ ok: true });
+});
+
+admin.get("/shop16688/diagnostic", async (c) => c.json(await shop16688Diagnostic(c.get("platform"))));
+
+admin.post("/shop16688/poll-now", async (c) => {
+  const summary = await pollShop16688(c.get("platform"));
+  return c.json({ ok: true, summary, diagnostic: await shop16688Diagnostic(c.get("platform")) });
 });
 
 admin.post("/mail/test", async (c) => {
