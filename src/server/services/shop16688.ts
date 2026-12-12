@@ -114,7 +114,7 @@ export async function pollShop16688(platform: Platform): Promise<Shop16688Summar
   const db = platform.db;
   const summary = await processShop16688(config, {
     store: makeStore(platform),
-    client: new Shop16688Client({ appId: config.appId, secret: config.secret }),
+    client: new Shop16688Client({ appId: config.appId, secret: config.secret }, fetch, config.apiBase || undefined),
     fulfill: (orderNo) => fulfillInternal(platform, orderNo),
     async estimateCost(productId, optionId, quantity) {
       const r = await db.first<{ cost: number }>(
@@ -163,6 +163,7 @@ export async function shop16688Diagnostic(platform: Platform) {
   return {
     enabled: config.enabled, dryRun: config.dryRun, appIdSet: !!config.appId, secretSet: !!config.secret,
     mappingCount: Object.keys(config.mapping).length, pendingStatus: config.pendingStatus,
+    apiBase: config.apiBase ? (() => { try { return new URL(config.apiBase).host + "（relay）"; } catch { return "已设置"; } })() : "直连16688",
     configErrors: errors, lastPoll, rows,
   };
 }

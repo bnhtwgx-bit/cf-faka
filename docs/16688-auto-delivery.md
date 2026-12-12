@@ -78,3 +78,19 @@
 `npm test`（node:test，含差价护栏用例：毛利不足挂起、刚好达标放行、缺售价挂起、
 实际成本超线告警；以及签名对拍、配置 fail-closed、幂等、防重复采购/加卡、
 不确定结果停下、dry-run、数字状态跳过）。
+
+## WAF 拦截与 relay 转发（2026-12-12 实测）
+
+16688 前置腾讯 EdgeOne WAF：机房出口（Cloudflare Worker、本机 VM）直连被拦
+（HTTP 567 拦截页 / fetch TypeError），诊断里表现为 `拉取订单列表失败 … TypeError`、listed=0。
+解法与 ai-melody 相同：经 Mac 住宅出口 relay 转发。
+
+1. Mac 上更新 `~/muse-relay/relay.py`：在原 `/<secret>/shared/* → ai-melody.shop`
+   之外加一条 `/<secret>/openApi/* → https://www.16688.com.cn`（本地副本
+   `~/workspace/melody_api/relay.py` 已改好，scp 覆盖后重启 LaunchAgent
+   `com.muse.relay`；ai-melody 转发逻辑未动）。
+2. 后台设置「API 基址（relay）」填与 ai-melody 上游相同的 relay 地址
+   （`https://<funnel域名>/<secret>`，不带 `/shared` 尾巴；含密钥，后台掩码显示，
+   后台对后台复制，不要经过聊天）。留空 = 直连 16688。
+3. 点「立即轮询并看诊断」：`apiBase` 应显示 relay 域名，listed>0 即通。
+   签名按原始路径 `/openApi/...` 计算，relay 只剥密钥前缀，不影响验签。

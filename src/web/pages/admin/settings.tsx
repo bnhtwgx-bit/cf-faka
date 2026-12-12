@@ -110,6 +110,7 @@ export default function SettingsPage() {
           <Field label="单笔成本上限（分）"><Input type="number" value={s.shop16688_max_cost_cents} onChange={set("shop16688_max_cost_cents")} /></Field>
           <Field label="每日采购上限（分）"><Input type="number" value={s.shop16688_daily_cap_cents} onChange={set("shop16688_daily_cap_cents")} /></Field>
           <Field label="最小毛利率（%）" hint="预估进价须 ≤ 售价×(1−该值%) 才采购，默认 10"><Input type="number" value={s.shop16688_min_margin_percent} onChange={set("shop16688_min_margin_percent")} /></Field>
+          <Field label="API 基址（relay）" hint="留空直连16688；机房出口被WAF拦时填 Mac relay 地址（含密钥前缀），已设置显示掩码"><Input type="password" value={s.shop16688_api_base} onChange={set("shop16688_api_base")} placeholder="https://…ts.net/<密钥前缀>" /></Field>
           <Field label="待发货 status 取值" hint="留空则按状态文本过滤；填数字则传给 order/list"><Input value={s.shop16688_pending_status} onChange={set("shop16688_pending_status")} /></Field>
           <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.shop16688_mapping} onChange={set("shop16688_mapping")} placeholder='{"G59485522":{"product_id":1,"delivery":"manual","sale_price_cents":16900}}' /></Field>
           <div className="sm:col-span-2 space-y-2">

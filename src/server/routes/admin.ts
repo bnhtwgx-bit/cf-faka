@@ -436,12 +436,14 @@ admin.get("/settings", async (c) => {
   for (const k of Object.keys(DEFAULT_SETTINGS)) out[k] = (s as any)[k];
   // 16688 secret 不回显明文；前端回传掩码表示不修改
   if (out.shop16688_secret) out.shop16688_secret = "********";
+  if (out.shop16688_api_base) out.shop16688_api_base = "********";
   return c.json(out);
 });
 
 admin.post("/settings", async (c) => {
   const body = await c.req.json();
   if (body.shop16688_secret === "********") delete body.shop16688_secret;
+  if (body.shop16688_api_base === "********") delete body.shop16688_api_base;
   await saveSettings(c.get("platform").db, body);
   return c.json({ ok: true });
 });

@@ -58,6 +58,8 @@ export interface Shop16688Config {
   pendingStatus: string;
   /** 最小毛利率（%）：预估进价须 <= 售价×(1-该值%) 才采购，默认 10 */
   minMarginPercent: number;
+  /** API 基址：空=直连 https://www.16688.com.cn；填 relay 地址则经 Mac 转发（EdgeOne WAF 拦机房出口时用） */
+  apiBase: string;
 }
 
 const toInt = (v: unknown, def = 0) => {
@@ -101,6 +103,7 @@ export function parseShop16688Config(s: Record<string, string>): { config: Shop1
     maxCostCents: toInt(s.shop16688_max_cost_cents, 20000),
     dailyCapCents: toInt(s.shop16688_daily_cap_cents, 50000),
     pendingStatus: (s.shop16688_pending_status || "").trim(),
+    apiBase: (s.shop16688_api_base || "").trim().replace(/\/+$/, ""),
     minMarginPercent: (() => {
       const n = parseFloat(String(s.shop16688_min_margin_percent ?? "").trim());
       return Number.isFinite(n) ? n : 10;
@@ -111,6 +114,7 @@ export function parseShop16688Config(s: Record<string, string>): { config: Shop1
     if (!Object.keys(mapping).length) errors.push("已开启但映射表为空");
     if (config.maxCostCents <= 0) errors.push("单笔成本上限必须大于 0");
     if (config.dailyCapCents <= 0) errors.push("每日采购上限必须大于 0");
+    if (config.apiBase && !/^https:\/\/[^\s]+$/.test(config.apiBase)) errors.push("shop16688_api_base 须为 https:// 开头的地址");
     if (!(config.minMarginPercent >= 0 && config.minMarginPercent < 100))
       errors.push("最小毛利率 shop16688_min_margin_percent 须在 0（含）到 100（不含）之间");
   }
@@ -262,13 +266,13 @@ export class Shop16688Client implements Shop16688ClientLike {
       });
     } catch (e: any) {
       // 网络错误/超时：请求可能已到达，结果不确定。错误信息不含密钥与签名。
-      throw new Shop16688ApiError(`16688 请求失败（${path}）：${e?.name || "network error"}`, true);
+      throw new Shop16688ApiError(`16688 请求失败（${path}）：${e?.name || "network error"}${e?.message ? ` ${String(e.message).slice(0, 200)}` : ""}`, true);
     }
     const text = await res.text().catch(() => "");
     let json: any = null;
     try { json = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
     if (!res.ok) throw new Shop16688ApiError(`16688 HTTP ${res.status}（${path}）${json?.msg || json?.message ? `：${json.msg || json.message}` : ""}`, res.status >= 500);
-    if (!json || typeof json !== "object") throw new Shop16688ApiError(`16688 响应不是 JSON（${path}）`, true);
+    if (!json || typeof json !== "object") throw new Shop16688ApiError(`16688 响应不是 JSON（${path}，HTTP ${res.status}）：${text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)}`, true);
     const code = json.code;
     const ok = json.success === true || code === undefined || [0, 1, 200, "0", "1", "200"].includes(code);
     if (!ok) throw new Shop16688ApiError(`16688 接口报错（${path}，code=${code}）：${json.msg || json.message || "未知错误"}`, false);

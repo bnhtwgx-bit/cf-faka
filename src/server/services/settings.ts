@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   shop16688_max_cost_cents: "20000",
   shop16688_daily_cap_cents: "50000",
   shop16688_pending_status: "",
+  shop16688_api_base: "", // 空=直连16688；填 relay 地址（含密钥前缀）则经 Mac 转发，避开 EdgeOne WAF 对机房出口的拦截
   shop16688_min_margin_percent: "10",
   shop16688_last_poll: "", // 诊断：最近一次轮询摘要 JSON（无密钥）
   // 防爆破（始终开启，可调整频率）
