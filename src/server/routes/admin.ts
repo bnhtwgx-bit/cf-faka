@@ -17,6 +17,7 @@ import { stripDangerousHtml } from "../services/sanitize";
 import { importItems, markupPrice, syncSource, testSource, type SourceRow } from "../services/upstream";
 import { adapterFor, cleanConfig, getPlugin, pluginList } from "../upstream";
 import { pollShop16688, probeShop16688, shop16688Diagnostic } from "../services/shop16688";
+import { pollKmdian, kmdianDiagnostic } from "../services/kmdian";
 
 export const admin = new Hono<AppEnv>();
 
@@ -437,6 +438,7 @@ admin.get("/settings", async (c) => {
   // 16688 secret 不回显明文；前端回传掩码表示不修改
   if (out.shop16688_secret) out.shop16688_secret = "********";
   if (out.shop16688_api_base) out.shop16688_api_base = "********";
+  if (out.kmdian_api_key) out.kmdian_api_key = "********";
   return c.json(out);
 });
 
@@ -444,6 +446,7 @@ admin.post("/settings", async (c) => {
   const body = await c.req.json();
   if (body.shop16688_secret === "********") delete body.shop16688_secret;
   if (body.shop16688_api_base === "********") delete body.shop16688_api_base;
+  if (body.kmdian_api_key === "********") delete body.kmdian_api_key;
   await saveSettings(c.get("platform").db, body);
   return c.json({ ok: true });
 });
@@ -462,6 +465,13 @@ admin.post("/shop16688/probe", async (c) => {
   if (!tradeNo) return c.json({ ok: false, error: "缺少 trade_no" }, 400);
   const probe = await probeShop16688(c.get("platform"), tradeNo, body?.process === true);
   return c.json({ ...probe, diagnostic: await shop16688Diagnostic(c.get("platform")) });
+});
+
+admin.get("/kmdian/diagnostic", async (c) => c.json(await kmdianDiagnostic(c.get("platform"))));
+
+admin.post("/kmdian/poll-now", async (c) => {
+  const summary = await pollKmdian(c.get("platform"));
+  return c.json({ ok: true, summary, diagnostic: await kmdianDiagnostic(c.get("platform")) });
 });
 
 admin.post("/mail/test", async (c) => {

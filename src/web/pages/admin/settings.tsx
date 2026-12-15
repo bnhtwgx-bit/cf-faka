@@ -17,12 +17,15 @@ export default function SettingsPage() {
   const [testTo, setTestTo] = useState("");
   const [pwd, setPwd] = useState({ username: "", old_password: "", new_password: "" });
   const [diag, setDiag] = useState<any>(null);
+  const [kmDiag, setKmDiag] = useState<any>(null);
+  const [kmPolling, setKmPolling] = useState(false);
   const [polling, setPolling] = useState(false);
 
   useEffect(() => {
     api<Record<string, string>>("/api/admin/settings").then(setS);
     api<{ username: string }>("/api/admin/me").then((m) => setPwd((p) => ({ ...p, username: m.username })));
     api<any>("/api/admin/shop16688/diagnostic").then(setDiag).catch(() => {});
+    api<any>("/api/admin/kmdian/diagnostic").then(setKmDiag).catch(() => {});
   }, []);
   if (!s) return null;
   const set = (k: string) => (e: { target: { value: string } }) => setS({ ...s, [k]: e.target.value });
@@ -120,6 +123,38 @@ export default function SettingsPage() {
               catch (e: any) { toast.error(e.message); } finally { setPolling(false); }
             }}>{polling ? <Loader2 className="animate-spin" /> : null}立即轮询并看诊断</Button>
             {diag && <pre className="bg-muted overflow-auto rounded p-3 text-xs whitespace-pre-wrap">{JSON.stringify(diag, null, 2)}</pre>}
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>卡密小店自动发货</CardTitle>
+          <CardDescription>
+            轮询卡密小店已支付订单。模式：stock=预置卡密库存真自动（平台秒发、本站自动补货）；
+            semi=自动采购后通知店主经 QQ 发货（平台无发货接口）；manual=只通知人工处理。
+            默认关闭 + dry-run。API Key 在卡密小店店主中心创建，格式 app_id.secret，只存本站数据库、不回显。
+            映射 JSON 每条须填 sale_price_cents（售价，分/件），差价不足一律挂起不采购。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4 sm:grid-cols-2">
+          <div className="flex items-center gap-3">
+            <Switch checked={s.kmdian_enabled === "1"} onCheckedChange={(v) => setS({ ...s, kmdian_enabled: v ? "1" : "0" })} />开启自动发货轮询
+          </div>
+          <div className="flex items-center gap-3">
+            <Switch checked={s.kmdian_dry_run !== "0"} onCheckedChange={(v) => setS({ ...s, kmdian_dry_run: v ? "1" : "0" })} />dry-run（只记录不采购）
+          </div>
+          <Field label="API Key" hint="已设置时显示掩码，不修改请勿改动" className="sm:col-span-2"><Input type="password" value={s.kmdian_api_key} onChange={set("kmdian_api_key")} placeholder="app_id.secret" /></Field>
+          <Field label="单笔成本上限（分）"><Input type="number" value={s.kmdian_max_cost_cents} onChange={set("kmdian_max_cost_cents")} /></Field>
+          <Field label="每日采购上限（分）"><Input type="number" value={s.kmdian_daily_cap_cents} onChange={set("kmdian_daily_cap_cents")} /></Field>
+          <Field label="最小毛利率（%）"><Input type="number" value={s.kmdian_min_margin_percent} onChange={set("kmdian_min_margin_percent")} /></Field>
+          <Field label="商品映射 JSON" className="sm:col-span-2"><Textarea rows={4} value={s.kmdian_mapping} onChange={set("kmdian_mapping")} placeholder='{"KM79749416":{"product_id":17,"mode":"stock","target_stock":5,"sale_price_cents":690}}' /></Field>
+          <div className="sm:col-span-2 space-y-2">
+            <Button type="button" variant="outline" disabled={kmPolling} onClick={async () => {
+              setKmPolling(true);
+              try { const r = await api<any>("/api/admin/kmdian/poll-now", { json: {} }); setKmDiag(r.diagnostic); toast.success("已立即轮询一轮"); }
+              catch (e: any) { toast.error(e.message); } finally { setKmPolling(false); }
+            }}>{kmPolling ? <Loader2 className="animate-spin" /> : null}立即轮询并看诊断</Button>
+            {kmDiag && <pre className="bg-muted overflow-auto rounded p-3 text-xs whitespace-pre-wrap">{JSON.stringify(kmDiag, null, 2)}</pre>}
           </div>
         </CardContent>
       </Card>

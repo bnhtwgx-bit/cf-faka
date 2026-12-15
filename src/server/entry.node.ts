@@ -13,6 +13,7 @@ import { cleanupRateLimits } from "./services/ratelimit";
 import { processUpstreamQueue } from "./services/fulfill";
 import { syncDueSources } from "./services/upstream";
 import { pollShop16688 } from "./services/shop16688";
+import { pollKmdian } from "./services/kmdian";
 
 const DATA_DIR = path.resolve(process.env.DATA_DIR || "./data");
 const STATIC_DIR = path.resolve(process.env.STATIC_DIR || "./dist/client");
@@ -105,6 +106,7 @@ setInterval(() => {
   processUpstreamQueue(platform).catch((e) => console.error(e));
   syncDueSources(platform).catch((e) => console.error(e));
   pollShop16688(platform).catch((e) => console.error(e));
+  pollKmdian(platform).catch((e) => console.error(e));
 }, 60_000);
 
 serve({ fetch: app.fetch, port: PORT }, (info) => {

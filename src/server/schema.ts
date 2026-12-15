@@ -271,4 +271,31 @@ export const MIGRATIONS: string[][] = [
     `CREATE INDEX IF NOT EXISTS idx_shop16688_status ON shop16688_orders(status, updated_at)`,
     `CREATE INDEX IF NOT EXISTS idx_shop16688_created ON shop16688_orders(created_at)`,
   ],
+  // v7：卡密小店自动发货（订单幂等表 + 卡密库存计数）
+  [
+    `CREATE TABLE IF NOT EXISTS kmdian_orders (
+      trade_no TEXT PRIMARY KEY,
+      goods_no TEXT NOT NULL DEFAULT '',
+      product_id INTEGER NOT NULL DEFAULT 0,
+      quantity INTEGER NOT NULL DEFAULT 1,
+      buyer_input TEXT NOT NULL DEFAULT '',
+      internal_order_no TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'seen',
+      est_cost INTEGER NOT NULL DEFAULT 0,
+      actual_cost INTEGER NOT NULL DEFAULT 0,
+      delivery_content TEXT NOT NULL DEFAULT '',
+      error TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_kmdian_status ON kmdian_orders(status, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_kmdian_created ON kmdian_orders(created_at)`,
+    `CREATE TABLE IF NOT EXISTS kmdian_stock_state (
+      goods_no TEXT PRIMARY KEY,
+      imported INTEGER NOT NULL DEFAULT 0,
+      sold INTEGER NOT NULL DEFAULT 0,
+      pending_content TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    )`,
+  ],
 ];

@@ -78,7 +78,7 @@ function makeStore(platform: Platform): Shop16688Store {
 }
 
 /** 复用现有上游采购履约内部订单；只查询/推进，同一内部订单不会重复下单 */
-async function fulfillInternal(platform: Platform, internalOrderNo: string): Promise<FulfillOutcome> {
+export async function fulfillInternal(platform: Platform, internalOrderNo: string): Promise<FulfillOutcome> {
   const db = platform.db;
   const order = await db.first<any>(`SELECT * FROM orders WHERE order_no=?`, [internalOrderNo]);
   if (!order) return { state: "failed", content: "", costCents: 0, error: "内部订单不存在" };

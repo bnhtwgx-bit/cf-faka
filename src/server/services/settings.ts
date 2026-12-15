@@ -37,6 +37,16 @@ export const DEFAULT_SETTINGS = {
   shop16688_api_base: "", // 空=直连16688；填 relay 地址（含密钥前缀）则经 Mac 转发，避开 EdgeOne WAF 对机房出口的拦截
   shop16688_min_margin_percent: "10",
   shop16688_last_poll: "", // 诊断：最近一次轮询摘要 JSON（无密钥）
+  // 卡密小店自动发货（默认关 + 默认 dry-run；api_key 只存 settings，不进日志）
+  kmdian_enabled: "0",
+  kmdian_dry_run: "1",
+  kmdian_api_key: "",
+  kmdian_mapping: "",
+  kmdian_max_cost_cents: "20000",
+  kmdian_daily_cap_cents: "50000",
+  kmdian_api_base: "",
+  kmdian_min_margin_percent: "10",
+  kmdian_last_poll: "",
   // 防爆破（始终开启，可调整频率）
   rl_query_rpm: "20",
   rl_query_max_fails: "5",
