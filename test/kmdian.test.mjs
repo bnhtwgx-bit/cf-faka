@@ -36,6 +36,7 @@ test("客户端：X-Api-Key 头与导入卡密路径", async () => {
   await client.listPaidOrders();
   assert.match(calls[0].url, /\/orders\?paid_only=1/);
   assert.equal(calls[0].init.headers["x-api-key"], "app.secret");
+  assert.equal(calls[0].init.headers["user-agent"], "cf-faka/1.0");
   await client.addCards("KM1", ["c1"]);
   assert.match(calls[1].url, /\/products\/KM1\/cards$/);
   assert.deepEqual(JSON.parse(calls[1].init.body), { cards: ["c1"] });

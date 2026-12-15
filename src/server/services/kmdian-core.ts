@@ -207,7 +207,7 @@ export class KmdianClient implements KmdianClientLike {
     try {
       res = await this.fetchFn(`${this.base}${path}`, {
         ...init,
-        headers: { "x-api-key": this.apiKey, "content-type": "application/json", ...(init.headers || {}) },
+        headers: { "x-api-key": this.apiKey, "content-type": "application/json", "user-agent": "cf-faka/1.0", accept: "application/json", ...(init.headers || {}) },
         signal: AbortSignal.timeout(15_000),
       });
     } catch (e: any) {
