@@ -190,6 +190,8 @@ export function extractKmdianOrders(data: unknown): KmdianOrder[] {
 export interface KmdianClientLike {
   listPaidOrders(): Promise<KmdianOrder[]>;
   addCards(goodsNo: string, cards: string[]): Promise<void>;
+  /** 平台该商品可用卡密数（批次 available_count 合计）；查不到抛错 */
+  availableCards?(goodsNo: string): Promise<number>;
 }
 
 export class KmdianClient implements KmdianClientLike {
@@ -238,6 +240,12 @@ export class KmdianClient implements KmdianClientLike {
       method: "POST",
       body: JSON.stringify({ cards }),
     });
+  }
+
+  async availableCards(goodsNo: string): Promise<number> {
+    const data: any = await this.call(`/card-batches?goods_no=${encodeURIComponent(goodsNo)}&page=1&page_size=100`);
+    const rows = findArray(data);
+    return rows.reduce((n, r) => n + Math.max(0, toInt(r?.available_count ?? r?.available)), 0);
   }
 }
 
@@ -411,10 +419,32 @@ export async function processKmdian(cfg: KmdianConfig, deps: KmdianDeps): Promis
   const restock = async (goodsNo: string, mapping: KmdianMapping) => {
     const target = mapping.targetStock ?? 3;
     const state = (await deps.store.getStock(goodsNo)) ?? { goods_no: goodsNo, imported: 0, sold: 0, pending_content: "", updated_at: now() };
-    // 上轮导入不确定留下的内容：先人工确认，绝不自动重导
-    if (state.pending_content) { log(`卡密小店 ${goodsNo} 有待确认导入内容，跳过补货`); return; }
+    // 已采购未导入的内容：确定性拒绝（HTTP 4xx，如商品非卡密发货）可安全重导，
+    // 重导前查平台可用库存=0 确认未导入；不确定失败（超时/5xx）仍转人工绝不重导。
+    if (state.pending_content) {
+      const tradeNo0 = `RESTOCK-${goodsNo}-${state.imported}`;
+      const stuck = await deps.store.getRow(tradeNo0);
+      const definite = !!stuck && /HTTP 4\d\d|导入被拒可重试/.test(stuck.error || "");
+      if (!definite || cfg.dryRun) { log(`卡密小店 ${goodsNo} 有待确认导入内容，跳过补货`); return; }
+      let avail: number | null = null;
+      try { avail = deps.client.availableCards ? await deps.client.availableCards(goodsNo) : null; } catch { avail = null; }
+      if (avail === null || avail > 0) { log(`卡密小店 ${goodsNo} 平台库存核查=${avail}，不重导转人工`); return; }
+      const cards0 = splitCards(state.pending_content, stuck!.quantity || 1);
+      try {
+        await deps.client.addCards(goodsNo, cards0);
+      } catch (e: any) {
+        const unc = e instanceof KmdianApiError ? e.uncertain : true;
+        await deps.store.updateRow(tradeNo0, { status: unc ? "needs_manual" : "purchasing", error: unc ? `卡密导入结果不确定，禁止自动重导：${e?.message || e}` : `导入被拒可重试：${e?.message || e}`, updated_at: now() });
+        return;
+      }
+      await deps.store.saveStock({ ...state, imported: state.imported + cards0.length, pending_content: "", updated_at: now() });
+      await deps.store.updateRow(tradeNo0, { status: "notified", error: "", updated_at: now() });
+      sum.restocked += cards0.length;
+      log(`卡密小店 ${goodsNo} 已重导已采购卡密 ${cards0.length} 张（未重复采购）`);
+      return;
+    }
     const onHand = state.imported - state.sold;
-    const need = target - onHand;
+    const need = Math.min(target - onHand, 3); // 单批上限3件，防大额一次买满超钱包
     if (need <= 0) return;
     const product = await deps.productInfo(mapping.productId);
     if (!product || product.deliveryType === "manual") { log(`卡密小店 ${goodsNo} 补货跳过：本站商品不可自动采购`); return; }
@@ -461,9 +491,11 @@ export async function processKmdian(cfg: KmdianConfig, deps: KmdianDeps): Promis
     try {
       await deps.client.addCards(goodsNo, cards);
     } catch (e: any) {
-      // 导入结果不确定：内容留 pending_content 转人工核对，绝不重导（重导会重复卖同一张卡）
+      // 确定性拒绝（4xx/业务报错）= 确认未导入，下轮查库存=0 后只重导不重买；
+      // 不确定失败（超时/5xx）内容留 pending 转人工，绝不重导（会重复卖同一张卡）
+      const unc = e instanceof KmdianApiError ? e.uncertain : true;
       await deps.store.saveStock({ ...state, pending_content: out.content, updated_at: now() });
-      await deps.store.updateRow(tradeNo, { status: "needs_manual", error: `卡密导入结果不确定，禁止自动重导：${e?.message || e}`, delivery_content: out.content, actual_cost: out.costCents || est!, updated_at: now() });
+      await deps.store.updateRow(tradeNo, { status: unc ? "needs_manual" : "purchasing", error: unc ? `卡密导入结果不确定，禁止自动重导：${e?.message || e}` : `导入被拒可重试：${e?.message || e}`, delivery_content: out.content, actual_cost: out.costCents || est!, updated_at: now() });
       deps.notify("needs_manual", { ...(existing ?? newRow({ tradeNo, goodsNo, quantity: need, buyerInput: "", buyerContact: "", title: "", createdAt: now(), raw: {} }, mapping)), status: "needs_manual" }, "卡密导入结果不确定，已停下转人工核对库存");
       return;
     }

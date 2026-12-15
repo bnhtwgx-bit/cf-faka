@@ -131,3 +131,22 @@ test("dry-run：不采购不导入", async () => {
   assert.equal(s.delivered, 0);
   assert.equal(deps.rows.get("T1").error, "dry-run：未采购");
 });
+
+test("stock：导入400确定性拒绝后只重导不重买", async () => {
+  const { KmdianApiError } = await import("../src/server/services/kmdian-core.ts");
+  let buys = 0;
+  const deps = makeDeps({ est: 250, fulfill: { state: "delivered", content: "a\n\nb\n\nc\n\nd\n\ne", costCents: 250, error: "" } });
+  deps.fulfill = async () => { buys++; return { state: "delivered", content: "a\n\nb\n\nc", costCents: 150, error: "" }; };
+  let fail = true;
+  deps.client.addCards = async (g, cards) => { if (fail) throw new KmdianApiError("卡密小店 HTTP 400（/products/KM1/cards）：非卡密发货", false); deps.added.push({ g, cards }); };
+  deps.client.availableCards = async () => 0;
+  const c = cfg({ KM1: { product_id: 17, mode: "stock", target_stock: 5, sale_price_cents: 690 } });
+  await processKmdian(c, deps);
+  assert.equal(deps.added.length, 0);
+  fail = false;
+  const s2 = await processKmdian(c, deps);
+  assert.equal(s2.restocked, 3);
+  assert.equal(buys, 1, "重导不重复采购");
+  assert.equal(deps.stock.get("KM1").imported, 3);
+  assert.equal(deps.stock.get("KM1").pending_content, "");
+});
